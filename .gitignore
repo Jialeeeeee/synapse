@@ -6,8 +6,15 @@
 # Python artifacts
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Frontend dependencies (compiled output in synapse_core/ui_dist/ IS shipped)
+web/node_modules/
 
 # Local live sandbox outputs
 examples/live_sandbox_repo/
 examples/live_proof_report.json
 examples/codesign_output_*.json
+examples/codex_build_*.json

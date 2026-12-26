@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import shutil
 import socket
-import subprocess
 import sys
-from threading import Thread, Timer
 import time
 from typing import Callable
+
+from .supervisor import CancellationToken, ProcessSupervisor
+from .workspace import parse_legacy_verify_cmd, run_verification
 
 
 @dataclass
@@ -26,6 +27,7 @@ class EngineResult:
     events: list[dict] = field(default_factory=list)
     error: str | None = None
     quota_exhausted: bool = False
+    cancelled: bool = False
 
 
 _QUOTA_PATTERNS = (
@@ -127,7 +129,9 @@ def build_runtime_env(extra: dict | None = None) -> dict[str, str]:
             merged.append(p)
     env["PATH"] = os.pathsep.join(merged)
 
-    if not env.get("HTTP_PROXY") and not env.get("HTTPS_PROXY") and _proxy_reachable("127.0.0.1", 10808):
+    if (os.environ.get("SYNAPSE_AUTO_PROXY", "1") != "0"
+            and not any(k.lower() in ("http_proxy", "https_proxy", "all_proxy") for k in env)
+            and _proxy_reachable("127.0.0.1", 10808)):
         env["HTTP_PROXY"] = "http://127.0.0.1:10808"
         env["HTTPS_PROXY"] = "http://127.0.0.1:10808"
         env.setdefault("NO_PROXY", "localhost,127.0.0.1")
@@ -150,6 +154,8 @@ def run_agy_turn(
     mode: str = "accept-edits",
     timeout: int = 240,
     on_event: Callable[[dict], None] | None = None,
+    cancel_token: CancellationToken | None = None,
+    readonly: bool = False,
 ) -> EngineResult:
     """Execute one streaming turn on AGY CLI (`agy.exe`), resuming conversation when session_id is set."""
     t0 = time.monotonic()
@@ -170,21 +176,22 @@ def run_agy_turn(
         exe,
         "--input-format", "stream-json",
         "--output-format", "stream-json",
-        "--mode", mode,
-        "--dangerously-skip-permissions",
+        "--mode", "plan" if readonly else mode,
         "--effort", effort,
         "--add-dir", str(wd),
     ]
+    if not readonly:
+        cmd.append("--dangerously-skip-permissions")
     if model and model.lower() not in ("default", "none", ""):
         cmd += ["--model", model]
+    if readonly:
+        session_id = None
     if session_id:
         cmd += ["--conversation", session_id]
 
     payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
     env = build_runtime_env()
     events: list[dict] = []
-    stderr_chunks: list[str] = []
-    timed_out = [False]
     thread_id = session_id or ""
     reply = ""
     buf = ""
@@ -193,118 +200,88 @@ def run_agy_turn(
     last_out_emit = 0.0
     completed = False
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=wd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-    )
-
-    def drain_stderr():
+    def receive(raw_line):
+        nonlocal thread_id, reply, buf, thought_buf, last_thought_emit, last_out_emit, completed
         try:
-            for line in proc.stderr:
-                stderr_chunks.append(line)
-        except Exception:
-            pass
-
-    err_t = Thread(target=drain_stderr, daemon=True)
-    err_t.start()
-    watchdog = None
-    if timeout and timeout > 0:
-        def _kill():
-            timed_out[0] = True
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        watchdog = Timer(timeout, _kill)
-        watchdog.daemon = True
-        watchdog.start()
-
-    try:
-        if proc.stdin:
-            proc.stdin.write(payload)
-            proc.stdin.close()
-        for raw_line in proc.stdout:
-            try:
-                ev = json.loads(raw_line)
-            except ValueError:
-                continue
-            ev_type = ev.get("event")
-            if ev_type == "init":
-                cid = ev.get("conversation_id")
-                if cid:
-                    thread_id = cid
-                rec = {"kind": "session", "status": "thinking", "session_id": thread_id, "text": f"Session connected ({thread_id[:8]})"}
-                events.append(rec)
-                if on_event:
-                    on_event(rec)
-            elif ev_type == "step_update":
-                su = ev.get("step_update") or {}
-                cid = su.get("conversation_id")
-                if cid and not thread_id:
-                    thread_id = cid
-                stype = su.get("step_type") or ""
-                slow = stype.lower()
-                delta = su.get("text_delta") or ""
-                now_m = time.monotonic()
-                if any(tok in slow for tok in ("thought", "reason", "think")) and delta:
-                    thought_buf += delta
-                    if now_m - last_thought_emit >= 0.7:
-                        last_thought_emit = now_m
-                        rec = {"kind": "thinking", "status": "thinking", "text": thought_buf.strip()[-260:]}
-                        events.append(rec)
-                        if on_event:
-                            on_event(rec)
-                elif stype == "agent_response" and delta:
-                    buf += delta
-                    if now_m - last_out_emit >= 0.8:
-                        last_out_emit = now_m
-                        rec = {"kind": "output", "status": "acting", "text": buf.strip()[-260:]}
-                        events.append(rec)
-                        if on_event:
-                            on_event(rec)
-                elif stype and stype not in ("user_input", "agent_response"):
-                    rec = {"kind": "tool", "status": "acting", "step_type": stype, "step_index": su.get("step_index"), "text": f"Step #{su.get('step_index')}: {stype}"}
+            ev = json.loads(raw_line)
+            if not isinstance(ev, dict):
+                return
+        except ValueError:
+            return
+        ev_type = ev.get("event")
+        if ev_type == "init":
+            cid = ev.get("conversation_id")
+            if cid:
+                thread_id = cid
+            rec = {"kind": "session", "status": "thinking", "session_id": thread_id, "text": f"Session connected ({thread_id[:8]})"}
+            events.append(rec)
+            if on_event:
+                on_event(rec)
+        elif ev_type == "step_update":
+            su = ev.get("step_update") or {}
+            cid = su.get("conversation_id")
+            if cid and not thread_id:
+                thread_id = cid
+            stype = su.get("step_type") or ""
+            slow = stype.lower()
+            delta = su.get("text_delta") or ""
+            now_m = time.monotonic()
+            if any(tok in slow for tok in ("thought", "reason", "think")) and delta:
+                thought_buf = (thought_buf + delta)[-520:]
+                if now_m - last_thought_emit >= 0.7:
+                    last_thought_emit = now_m
+                    rec = {"kind": "thinking", "status": "thinking", "text": thought_buf.strip()[-260:]}
                     events.append(rec)
                     if on_event:
                         on_event(rec)
-            elif ev_type == "result":
-                turn = ev.get("result") or {}
-                completed = turn.get("status") == "SUCCESS"
-                thread_id = turn.get("conversation_id") or thread_id
-                reply = turn.get("response") or buf or ""
-                rec = {"kind": "done", "status": "done", "chars": len(reply), "text": f"Completed ({len(reply)} chars)"}
+            elif stype == "agent_response" and delta:
+                buf += delta
+                if now_m - last_out_emit >= 0.8:
+                    last_out_emit = now_m
+                    rec = {"kind": "output", "status": "acting", "text": buf.strip()[-260:]}
+                    events.append(rec)
+                    if on_event:
+                        on_event(rec)
+            elif stype and stype not in ("user_input", "agent_response"):
+                rec = {"kind": "tool", "status": "acting", "step_type": stype, "step_index": su.get("step_index"), "text": f"Step #{su.get('step_index')}: {stype}"}
                 events.append(rec)
                 if on_event:
                     on_event(rec)
-        rc = proc.wait()
-        err_t.join(timeout=2)
-    finally:
-        if watchdog:
-            watchdog.cancel()
+        elif ev_type == "result":
+            turn = ev.get("result") or {}
+            completed = turn.get("status") == "SUCCESS"
+            thread_id = turn.get("conversation_id") or thread_id
+            reply = turn.get("response") or buf or ""
+            rec = {"kind": "done", "status": "done", "chars": len(reply), "text": f"Completed ({len(reply)} chars)"}
+            events.append(rec)
+            if on_event:
+                on_event(rec)
 
+    try:
+        proc = ProcessSupervisor.run(cmd, cwd=wd, env=env, stdin_text=payload, timeout=timeout,
+                                     cancel_token=cancel_token, on_stdout_line=receive)
+    except OSError as exc:
+        return EngineResult("agy", thread_id or None, "", -1, time.monotonic() - t0,
+                            len(prompt), 0, events=events, error=str(exc))
+    rc = proc.exit_code
     dur = round(time.monotonic() - t0, 2)
     err = None
-    if timed_out[0]:
+    if proc.cancelled:
+        err = "AGY cancelled"
+    elif proc.timed_out:
         err = f"AGY timed out after {timeout}s"
-    elif rc != 0 or not completed:
-        tail = "".join(stderr_chunks).strip()[-400:]
+    elif rc != 0 or not completed or not (reply or buf).strip():
+        tail = proc.stderr.strip()[-400:]
         err = f"AGY exited {rc} (completed={completed}). {tail}".strip()
     return EngineResult(
         engine="agy",
         session_id=thread_id or None,
-        reply=reply or buf,
-        exit_code=-2 if timed_out[0] else rc,
+        reply="" if err else (reply or buf),
+        exit_code=-2 if proc.timed_out else rc,
+        cancelled=proc.cancelled,
         duration_sec=dur,
         prompt_chars=len(prompt),
-        reply_chars=len(reply or buf),
+        reply_chars=0 if err else len(reply or buf),
         events=events,
         error=err,
         quota_exhausted=is_quota_error(err),
@@ -321,6 +298,8 @@ def run_codex_turn(
     sandbox: str = "danger-full-access",
     timeout: int = 240,
     on_event: Callable[[dict], None] | None = None,
+    cancel_token: CancellationToken | None = None,
+    readonly: bool = False,
 ) -> EngineResult:
     """Execute one streaming turn on Codex CLI (`codex.exe`), distinguishing exec vs exec resume flags."""
     t0 = time.monotonic()
@@ -340,6 +319,8 @@ def run_codex_turn(
     is_git = (wd / ".git").exists()
     chosen_model = model or os.environ.get("SYNAPSE_CODEX_MODEL", "").strip() or None
 
+    if readonly:
+        session_id, sandbox = None, "read-only"
     if session_id:
         cmd = [exe, "--ask-for-approval", "never", "exec", "resume", "--json", "--effort", effort, "-c", 'approval_policy="never"']
         if sandbox == "danger-full-access":
@@ -363,137 +344,105 @@ def run_codex_turn(
 
     env = build_runtime_env()
     events: list[dict] = []
-    stderr_chunks: list[str] = []
     stream_errors: list[str] = []
-    timed_out = [False]
     thread_id = session_id or ""
     reply = ""
     completed = False
     failed = False
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=wd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-    )
-
-    def drain_stderr():
+    def receive(raw_line):
+        nonlocal thread_id, reply, completed, failed
         try:
-            for line in proc.stderr:
-                stderr_chunks.append(line)
-        except Exception:
-            pass
-
-    err_t = Thread(target=drain_stderr, daemon=True)
-    err_t.start()
-    watchdog = None
-    if timeout and timeout > 0:
-        def _kill():
-            timed_out[0] = True
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        watchdog = Timer(timeout, _kill)
-        watchdog.daemon = True
-        watchdog.start()
-
-    try:
-        if proc.stdin:
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-        for raw_line in proc.stdout:
-            try:
-                ev = json.loads(raw_line)
-            except ValueError:
-                continue
-            kind = ev.get("type")
-            if kind == "thread.started":
-                tid = ev.get("thread_id")
-                if tid:
-                    thread_id = tid
-                rec = {"kind": "session", "status": "thinking", "session_id": thread_id, "text": f"Thread connected ({thread_id[:8]})"}
+            ev = json.loads(raw_line)
+            if not isinstance(ev, dict):
+                return
+        except ValueError:
+            return
+        kind = ev.get("type")
+        if kind == "thread.started":
+            tid = ev.get("thread_id")
+            if tid:
+                thread_id = tid
+            rec = {"kind": "session", "status": "thinking", "session_id": thread_id, "text": f"Thread connected ({thread_id[:8]})"}
+            events.append(rec)
+            if on_event:
+                on_event(rec)
+        elif kind == "item.started":
+            item = ev.get("item") or {}
+            itype = item.get("type")
+            if itype == "command_execution":
+                cmd_s = (item.get("command") or "").strip().replace("\n", " ")[:180]
+                rec = {"kind": "tool", "status": "acting", "text": f"Run: {cmd_s}"}
                 events.append(rec)
                 if on_event:
                     on_event(rec)
-            elif kind == "item.started":
-                item = ev.get("item") or {}
-                itype = item.get("type")
-                if itype == "command_execution":
-                    cmd_s = (item.get("command") or "").strip().replace("\n", " ")[:180]
-                    rec = {"kind": "tool", "status": "acting", "text": f"Run: {cmd_s}"}
+            elif itype == "mcp_tool_call":
+                rec = {"kind": "tool", "status": "acting", "text": f"MCP: {item.get('server', '')}.{item.get('tool', '')}"}
+                events.append(rec)
+                if on_event:
+                    on_event(rec)
+        elif kind == "item.completed":
+            item = ev.get("item") or {}
+            itype = item.get("type")
+            if itype == "reasoning":
+                r_txt = (item.get("text") or "").strip()
+                if not r_txt and isinstance(item.get("summary"), list):
+                    r_txt = " ".join(s.get("text", "") for s in item["summary"] if isinstance(s, dict)).strip()
+                if r_txt:
+                    rec = {"kind": "thinking", "status": "thinking", "text": r_txt[:300]}
                     events.append(rec)
                     if on_event:
                         on_event(rec)
-                elif itype == "mcp_tool_call":
-                    rec = {"kind": "tool", "status": "acting", "text": f"MCP: {item.get('server', '')}.{item.get('tool', '')}"}
+            elif itype == "agent_message":
+                txt = item.get("text") or ""
+                if txt.strip():
+                    reply = txt
+                    rec = {"kind": "output", "status": "acting", "text": txt.strip()[:260]}
                     events.append(rec)
                     if on_event:
                         on_event(rec)
-            elif kind == "item.completed":
-                item = ev.get("item") or {}
-                itype = item.get("type")
-                if itype == "reasoning":
-                    r_txt = (item.get("text") or "").strip()
-                    if not r_txt and isinstance(item.get("summary"), list):
-                        r_txt = " ".join(s.get("text", "") for s in item["summary"] if isinstance(s, dict)).strip()
-                    if r_txt:
-                        rec = {"kind": "thinking", "status": "thinking", "text": r_txt[:300]}
-                        events.append(rec)
-                        if on_event:
-                            on_event(rec)
-                elif itype == "agent_message":
-                    txt = item.get("text") or ""
-                    if txt.strip():
-                        reply = txt
-                        rec = {"kind": "output", "status": "acting", "text": txt.strip()[:260]}
-                        events.append(rec)
-                        if on_event:
-                            on_event(rec)
-                elif itype == "file_change":
-                    paths = [c.get("path", "") for c in (item.get("changes") or []) if isinstance(c, dict)]
-                    rec = {"kind": "file_change", "status": "acting", "paths": paths, "text": "Modified: " + ", ".join(paths)[:220]}
-                    events.append(rec)
-                    if on_event:
-                        on_event(rec)
-                elif itype == "command_execution":
-                    rec = {"kind": "tool", "status": "acting", "exit_code": item.get("exit_code"), "text": f"Command exit {item.get('exit_code')}"}
-                    events.append(rec)
-                    if on_event:
-                        on_event(rec)
-            elif kind == "turn.completed":
-                completed = True
-            elif kind == "turn.failed":
-                failed = True
-                err_obj = ev.get("error")
-                if isinstance(err_obj, dict) and err_obj.get("message"):
-                    stream_errors.append(str(err_obj["message"]))
-                elif err_obj:
-                    stream_errors.append(str(err_obj))
-            elif kind == "error":
-                msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("message")
-                if msg:
-                    stream_errors.append(str(msg))
-        rc = proc.wait()
-        err_t.join(timeout=2)
-    finally:
-        if watchdog:
-            watchdog.cancel()
+            elif itype == "file_change":
+                paths = [c.get("path", "") for c in (item.get("changes") or []) if isinstance(c, dict)]
+                rec = {"kind": "file_change", "status": "acting", "paths": paths, "text": "Modified: " + ", ".join(paths)[:220]}
+                events.append(rec)
+                if on_event:
+                    on_event(rec)
+            elif itype == "command_execution":
+                rec = {"kind": "tool", "status": "acting", "exit_code": item.get("exit_code"), "text": f"Command exit {item.get('exit_code')}"}
+                events.append(rec)
+                if on_event:
+                    on_event(rec)
+        elif kind == "turn.completed":
+            completed = True
+        elif kind == "turn.failed":
+            failed = True
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                stream_errors.append(str(err_obj["message"]))
+            elif err_obj:
+                stream_errors.append(str(err_obj))
+        elif kind == "error":
+            failed = True
+            msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("message")
+            if msg:
+                stream_errors.append(str(msg))
 
+    try:
+        proc = ProcessSupervisor.run(cmd, cwd=wd, env=env, stdin_text=prompt, timeout=timeout,
+                                     cancel_token=cancel_token, on_stdout_line=receive)
+    except OSError as exc:
+        return EngineResult("codex", thread_id or None, "", -1, time.monotonic() - t0,
+                            len(prompt), 0, events=events, error=str(exc))
+    rc = proc.exit_code
     dur = round(time.monotonic() - t0, 2)
     err = None
-    if timed_out[0]:
+    if proc.cancelled:
+        err = "Codex cancelled"
+    elif proc.timed_out:
         err = f"Codex timed out after {timeout}s"
-    elif rc != 0 or failed or not completed:
+    elif rc != 0 or failed or not completed or not reply.strip():
         stream_detail = " | ".join(stream_errors)[-400:]
-        tail = "".join(stderr_chunks).strip()[-600:]
+        tail = proc.stderr.strip()[-600:]
         parts = [f"Codex exited {rc} (completed={completed}, failed={failed})."]
         if stream_detail:
             parts.append(f"stream_error={stream_detail}")
@@ -503,60 +452,34 @@ def run_codex_turn(
     return EngineResult(
         engine="codex",
         session_id=thread_id or None,
-        reply=reply,
-        exit_code=-2 if timed_out[0] else rc,
+        reply="" if err else reply,
+        exit_code=-2 if proc.timed_out else rc,
+        cancelled=proc.cancelled,
         duration_sec=dur,
         prompt_chars=len(prompt),
-        reply_chars=len(reply),
+        reply_chars=0 if err else len(reply),
         events=events,
         error=err,
         quota_exhausted=is_quota_error(err),
     )
 
 
-def run_shell_verdict(command: str, workdir: Path | str, timeout: int = 120) -> EngineResult:
-    """Run deterministic verification command with zero LLM tokens."""
-    t0 = time.monotonic()
-    wd = Path(workdir).resolve()
-    env = build_runtime_env()
-    try:
-        proc = subprocess.run(
-            command,
-            cwd=wd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
-        )
-        out = proc.stdout or ""
-        dur = round(time.monotonic() - t0, 2)
-        return EngineResult(
-            engine="shell",
-            session_id=None,
-            reply=out,
-            exit_code=proc.returncode,
-            duration_sec=dur,
-            prompt_chars=len(command),
-            reply_chars=len(out),
-            events=[{"kind": "shell", "exit_code": proc.returncode}],
-            error=None if proc.returncode == 0 else f"exit code {proc.returncode}",
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        return EngineResult(
-            engine="shell",
-            session_id=None,
-            reply=out,
-            exit_code=-2,
-            duration_sec=round(time.monotonic() - t0, 2),
-            prompt_chars=len(command),
-            reply_chars=len(out),
-            error=f"Shell verification timed out after {timeout}s",
-        )
+def run_shell_verdict(command: str, workdir: Path | str, timeout: int = 120, *,
+                      cancel_token: CancellationToken | None = None) -> EngineResult:
+    """Compatibility adapter. Never execute agent-provided command text."""
+    parsed = parse_legacy_verify_cmd(command)
+    if not parsed:
+        return EngineResult("shell", None, "", -1, 0.0, len(command), 0,
+                            error="Unsupported verification command")
+    result = run_verification(*parsed, cwd=workdir, timeout=timeout, cancel_token=cancel_token)
+    out = result["output"]
+    passed = result["outcome"] == "PASS"
+    # Legacy callers test exit_code alone, including for zero-test runs.
+    code = result["exit_code"] if passed else (result["exit_code"] or -1)
+    return EngineResult("shell", None, out, code, result["duration_sec"], len(command), len(out),
+                        events=[{"kind": "shell", "exit_code": code, "outcome": result["outcome"]}],
+                        error=None if passed else f"Verification {result['outcome']} (exit {code})",
+                        cancelled=bool(cancel_token and cancel_token.is_cancelled()))
 
 
 class MockEngine:

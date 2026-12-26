@@ -13,8 +13,8 @@ from synapse_core.hooks import handle_agy_hook, handle_codex_hook
 from synapse_core.installer import init_workspace
 from synapse_core.mcp_server import SynapseMCPServer
 from synapse_core.radar import serve_radar
-from synapse_core.roster import PLAYBOOKS, load_roster, roster_catalog, save_roster
-from synapse_core.swarm import SwarmOrchestrator
+from synapse_core.roster import PLAYBOOKS, VERIFICATION_PROFILE_NAMES, load_roster
+from synapse_core.control import SynapseControlService
 
 
 def _print_json(obj) -> None:
@@ -98,7 +98,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--all-engine", default=None, choices=("agy", "codex"), help="Run all LLM roles on a single engine")
     p_run.add_argument("--bind", action="append", default=[], help="Role binding: role=engine[:model[:effort]]")
     p_run.add_argument("--verify-cmd", default=None)
-    p_run.add_argument("--max-rounds", type=int, default=2)
+    p_run.add_argument("--strategy", choices=("single", "partitioned", "arena"), default="single")
+    p_run.add_argument("--verification-profile", choices=VERIFICATION_PROFILE_NAMES)
+    p_run.add_argument("--verification-target", action="append", dest="verification_targets")
+    p_run.add_argument("--no-pivot", action="store_true")
+    p_run.add_argument("--max-rounds", type=int, default=4)
     p_run.add_argument("--timeout", type=int, default=240)
     p_run.add_argument("--no-worktrees", action="store_true")
     p_run.add_argument("--no-failover", action="store_true", help="Disable automatic quota-exhaustion failover between Codex and AGY")
@@ -110,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bind.add_argument("--set", dest="sets", action="append", default=[], help="role=engine[:model[:effort]] or role=auto")
     p_bind.add_argument("--clear-bindings", action="store_true")
 
-    p_radar = sub.add_parser("radar", help="Start Synapse Mission Control SSE dashboard")
+    p_radar = sub.add_parser("ui", aliases=["radar"], help="Start Synapse Mission Control SSE dashboard")
+    p_radar.add_argument("--open", action="store_true")
     p_radar.add_argument("--workdir", default=".")
     p_radar.add_argument("--port", type=int, default=18890)
 
@@ -134,11 +139,12 @@ def main(argv: list[str] | None = None) -> int:
         server.serve_stdio()
         return 0
 
-    if args.cmd == "radar":
-        serve_radar(args.workdir, port=args.port)
+    if args.cmd in ("ui", "radar"):
+        serve_radar(args.workdir, port=args.port, open_browser=args.open)
         return 0
 
-    cortex = Cortex(args.workdir)
+    service = SynapseControlService(args.workdir) if args.cmd in ("run", "bind", "status") else None
+    cortex = service.cortex if service else Cortex(args.workdir)
 
     if args.cmd == "commit":
         payload = {}
@@ -205,7 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "status":
-        snap = cortex.snapshot()
+        cortex.render_live_state_md(force=True)
+        snap = service.get_state()
         snap["executables"] = {
             name: {"found": bool(path), "path": path}
             for name in ("agy", "codex", "git")
@@ -223,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.clear_bindings:
             payload["bindings"] = {}
         elif args.sets:
-            current_b = dict(load_roster(args.workdir).get("bindings") or {})
+            current_b = dict(load_roster(cortex.workdir).get("bindings") or {})
             for item in args.sets:
                 if "=" not in item:
                     parser.error(f"Invalid --set {item!r}; expected role=slot")
@@ -231,8 +238,8 @@ def main(argv: list[str] | None = None) -> int:
                 current_b[rk.strip()] = rv.strip()
             payload["bindings"] = current_b
         if payload:
-            save_roster(args.workdir, payload)
-        _print_json(roster_catalog(args.workdir))
+            service.update_bindings(payload)
+        _print_json(service.get_roster())
         return 0
 
     if args.cmd == "run":
@@ -243,9 +250,12 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"Invalid --bind {item!r}; expected role=slot")
             rk, rv = item.split("=", 1)
             bindings[rk.strip()] = rv.strip()
-        orch = SwarmOrchestrator(cortex, on_progress=lambda m: print(m, file=sys.stderr, flush=True))
-        res = orch.run_mission(
-            args.goal,
+        res = service.run_mission(
+            args.goal, on_progress=lambda m: print(m, file=sys.stderr, flush=True),
+            strategy=args.strategy,
+            verification_profile=args.verification_profile,
+            verification_targets=args.verification_targets,
+            cognitive_pivot=not args.no_pivot,
             roles=roles,
             playbook=args.playbook,
             bindings=bindings or None,

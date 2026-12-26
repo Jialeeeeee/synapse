@@ -1,9 +1,13 @@
-"""Decoupled Role != ModelSlot != Playbook registry for Synapse v0.2."""
+"""Decoupled Role != ModelSlot != Playbook registry for Synapse v0.3."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 from pathlib import Path
+
+from .workspace import VERIFICATION_PROFILES
+
+VERIFICATION_PROFILE_NAMES = tuple(VERIFICATION_PROFILES)
 
 
 @dataclass(frozen=True)
@@ -11,6 +15,10 @@ class ModelSlot:
     engine: str  # "agy" | "codex" | "shell"
     model: str | None = None
     effort: str = "high"
+
+    def __post_init__(self):
+        if self.engine not in ("agy", "codex", "shell"):
+            raise ValueError(f"Unsupported engine {self.engine!r}")
 
     def to_spec(self) -> str:
         if self.engine == "shell":
@@ -32,7 +40,11 @@ def parse_model_slot(raw: str | dict | ModelSlot) -> ModelSlot:
     if isinstance(raw, ModelSlot):
         return raw
     if isinstance(raw, dict):
-        eng = str(raw.get("engine") or "agy").strip().lower()
+        if not isinstance(raw.get("engine"), str) or any(
+            raw.get(k) is not None and not isinstance(raw[k], str) for k in ("model", "effort")
+        ):
+            raise ValueError("Invalid ModelSlot fields")
+        eng = raw["engine"].strip().lower()
         if eng == "shell":
             return ModelSlot("shell", None, "none")
         model = str(raw["model"]).strip() if raw.get("model") else None
@@ -220,16 +232,19 @@ DEFAULT_ROLES: dict[str, RoleSpec] = {
 
 PLAYBOOKS: dict[str, dict] = {
     "code-delivery": {
+        "verification_required": True,
         "label": "工程研发闭环",
         "description": "架构契约 → 后端实现 → 0-Token单测 → 反驳核验",
         "roles": ["architect", "backend", "tester", "red_team"],
     },
     "full-stack": {
+        "verification_required": True,
         "label": "全栈并行小队",
         "description": "信息搜集 → 架构契约 → 前端+后端并行(Worktree) → 实证测试 → 反驳核验",
         "roles": ["scout", "architect", "frontend", "backend", "tester", "red_team"],
     },
     "research-creative": {
+        "verification_required": False,
         "label": "研究与创意评审",
         "description": "项目经理 → 信息搜集 → 内容与方案 → 创意性外审 + 反驳核验",
         "roles": ["pm", "scout", "creator", "creative_reviewer", "red_team"],
@@ -254,6 +269,13 @@ def resolve_role(name: str) -> RoleSpec:
     if canonical not in DEFAULT_ROLES:
         raise ValueError(f"Unknown role {name!r}; valid roles: {list(DEFAULT_ROLES)} (aliases: {list(ROLE_ALIASES)})")
     return DEFAULT_ROLES[canonical]
+
+
+def _binding(spec: RoleSpec, raw) -> ModelSlot:
+    slot = parse_model_slot(raw)
+    if slot.engine == "shell" and spec.phase != "verify":
+        raise ValueError(f"Cannot bind shell to {spec.name}")
+    return slot
 
 
 def roster_path(workdir: Path | str) -> Path:
@@ -283,7 +305,7 @@ def load_roster(workdir: Path | str) -> dict:
         for k, v in (raw.get("bindings") or {}).items():
             try:
                 spec = resolve_role(k)
-                bindings[spec.name] = parse_model_slot(v).to_spec()
+                bindings[spec.name] = _binding(spec, v).to_spec()
             except ValueError:
                 continue
         return {
@@ -305,12 +327,12 @@ def save_roster(workdir: Path | str, data: dict) -> dict:
     if "bindings" in data and isinstance(data["bindings"], dict):
         cleaned = {}
         for k, v in data["bindings"].items():
-            if not v or str(v).lower() in ("auto", "default"):
+            if v is None or v == "" or str(v).lower() in ("auto", "default"):
                 continue
             spec = resolve_role(k)
-            if spec.default_slot.engine == "shell":
-                continue
-            cleaned[spec.name] = parse_model_slot(v).to_spec()
+            slot = _binding(spec, v)
+            if spec.default_slot.engine != "shell":
+                cleaned[spec.name] = slot.to_spec()
         current["bindings"] = cleaned
     path = roster_path(workdir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -334,8 +356,8 @@ def resolve_slot(
     # 1. Explicit per-run binding
     if bindings:
         for candidate_key in (norm_key, spec.name):
-            if candidate_key in bindings and bindings[candidate_key]:
-                return parse_model_slot(bindings[candidate_key]), True
+            if candidate_key in bindings and bindings[candidate_key] is not None:
+                return _binding(spec, bindings[candidate_key]), True
 
     # 2. Explicit per-run all_engine
     if all_engine in ("agy", "codex"):
@@ -344,8 +366,8 @@ def resolve_slot(
     # 3. Saved workspace roster binding
     if saved_roster:
         s_bind = saved_roster.get("bindings") or {}
-        if spec.name in s_bind and s_bind[spec.name]:
-            return parse_model_slot(s_bind[spec.name]), True
+        if spec.name in s_bind and s_bind[spec.name] is not None:
+            return _binding(spec, s_bind[spec.name]), True
         if saved_roster.get("all_engine") in ("agy", "codex"):
             return ModelSlot(saved_roster["all_engine"], None, spec.default_slot.effort), True
 
@@ -361,4 +383,5 @@ def roster_catalog(workdir: Path | str) -> dict:
         "aliases": dict(ROLE_ALIASES),
         "playbooks": PLAYBOOKS,
         "presets": MODEL_PRESETS,
+        "verification_profiles": VERIFICATION_PROFILE_NAMES,
     }

@@ -243,8 +243,8 @@ class TestSynapse(unittest.TestCase):
             if role == "backend":
                 if rnd == 1:
                     self.assertIsNone(call["session_id"])
-                    (self.tmp / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-                    (self.tmp / "test_calc.py").write_text(
+                    (Path(call["workdir"]) / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+                    (Path(call["workdir"]) / "test_calc.py").write_text(
                         "import unittest\nfrom calc import add\nclass T(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3), 5)\n",
                         encoding="utf-8",
                     )
@@ -256,14 +256,14 @@ class TestSynapse(unittest.TestCase):
                 # Round 2 must resume warm session and receive delta blocker!
                 self.assertEqual(call["session_id"], "codex-b-1")
                 self.assertIn("a - b", call["prompt"])
-                (self.tmp / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                (Path(call["workdir"]) / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
                 return EngineResult(
                     engine="codex", session_id="codex-b-1", exit_code=0, duration_sec=0.1,
                     prompt_chars=len(call["prompt"]), reply_chars=90,
                     reply='```synapse-json\n{"summary":"Fixed calc.add","commits":[{"kind":"artifact","topic":"calc-fix","summary":"Changed minus to plus","files":["calc.py"]}]}\n```',
                 )
             if role == "tester":
-                code = (self.tmp / "calc.py").read_text(encoding="utf-8")
+                code = (Path(call["workdir"]) / "calc.py").read_text(encoding="utf-8")
                 ok = "a + b" in code
                 return EngineResult(
                     engine="shell", session_id=None, exit_code=0 if ok else 1, duration_sec=0.05,
@@ -325,8 +325,8 @@ class TestSynapse(unittest.TestCase):
                 # Must be fresh isolated AGY session (NOT Codex UUID) with active contract injected!
                 self.assertIsNone(call["session_id"])
                 self.assertIn("mul.mul(a,b)", call["prompt"])
-                (self.tmp / "mul.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
-                (self.tmp / "test_mul.py").write_text(
+                (Path(call["workdir"]) / "mul.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+                (Path(call["workdir"]) / "test_mul.py").write_text(
                     "import unittest\nfrom mul import mul\nclass T(unittest.TestCase):\n    def test_m(self): self.assertEqual(mul(3,4), 12)\n",
                     encoding="utf-8",
                 )
@@ -364,7 +364,7 @@ class TestSynapse(unittest.TestCase):
         self.assertEqual(res["failovers"][0]["to_engine"], "agy")
         self.assertEqual(res["exhausted_engines"], ["codex"])
         self.assertEqual(res["metrics"]["failovers_count"], 1)
-        rec = self.cortex.recall("quota-failover")
+        rec = self.cortex.recall("quota-failover", mission_id=res["mission_id"])
         self.assertTrue(any("quota-failover:codex->agy" in r["topic"] for r in rec["results"]))
 
     def test_all_same_engine_multi_role_playbook(self):
@@ -407,7 +407,8 @@ class TestSynapse(unittest.TestCase):
         )
         self.assertTrue(res["converged"])
         self.assertEqual(res["playbook"], "research-creative")
-        self.assertEqual([r for r, _, _ in seen], ["pm", "scout", "creator", "creative_reviewer", "red_team"])
+        self.assertEqual([r for r, _, _ in seen[:3]], ["pm", "scout", "creator"])
+        self.assertEqual({r for r, _, _ in seen[3:]}, {"creative_reviewer", "red_team"})
         self.assertEqual(len({sid for _, _, sid in seen}), 5)
         for role_key in ("pm", "scout", "creator", "creative_reviewer", "red_team"):
             self.assertTrue(res["resolved_bindings"][role_key].startswith("codex:"))
@@ -457,13 +458,14 @@ class TestSynapse(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
                 html = resp.read().decode("utf-8")
             self.assertIn("Synapse Mission Control", html)
-            self.assertIn("ICONS", html)
-            self.assertIn("<svg", html)
+            import re
+            config = json.loads(re.search(r"window\.__SYNAPSE_BOOTSTRAP__\s*=\s*(\{.*?\});", html)[1])
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + config["token"]}
 
             req_bind = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/bindings",
                 data=json.dumps({"active_playbook": "research-creative", "all_engine": "agy"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req_bind, timeout=5) as resp:
@@ -474,7 +476,7 @@ class TestSynapse(unittest.TestCase):
             req_demo = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/demo",
                 data=json.dumps({"goal": "Test live demo stream"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req_demo, timeout=5) as resp:
@@ -483,7 +485,8 @@ class TestSynapse(unittest.TestCase):
             deadline = time.monotonic() + 10.0
             state_data = {}
             while time.monotonic() < deadline:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
+                with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/state", headers=headers), timeout=5) as resp:
                     state_data = json.loads(resp.read().decode("utf-8"))
                 missions = state_data.get("missions") or []
                 if missions and missions[0]["state"] == "converged":

@@ -1,7 +1,7 @@
 """Event-sourced, superseding shared memory graph backed by SQLite WAL + FTS5."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -20,6 +20,7 @@ KIND_PREFIXES = {
     "challenge": "X",
     "verdict": "V",
     "checkpoint": "K",
+    "obligation": "O",
 }
 
 VALID_KINDS = tuple(KIND_PREFIXES.keys())
@@ -60,11 +61,38 @@ def estimate_tokens(text: str) -> int:
     return cjk + max(1, (other + 3) // 4) if other > 0 else cjk
 
 
+DEBOUNCE_MS = 500
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(content)
+        if path.is_file():
+            tmp.chmod(path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def resolve_repo_root(path: Path | str) -> Path:
+    override = os.environ.get("SYNAPSE_REPO_ROOT")
+    if override and Path(override).is_dir():
+        return Path(override).resolve()
+    root = Path(path).resolve()
+    for parent in (root, *root.parents):
+        if (parent / ".synapse").exists() or (parent / ".git").exists():
+            return parent
+    return root
+
+
 class Cortex:
     """Shared delta-push state graph for AGY, Codex, and Swarm roles."""
 
     def __init__(self, workdir: Path | str, db_path: Path | str | None = None):
-        self.workdir = Path(workdir).resolve()
+        self.workdir = resolve_repo_root(workdir) if db_path is None else Path(workdir).resolve()
         self.synapse_dir = self.workdir / ".synapse"
         self.db_path = Path(db_path).resolve() if db_path else self.synapse_dir / "cortex.sqlite3"
         self.live_state_path = self.db_path.parent / "LIVE_STATE.md"
@@ -72,21 +100,34 @@ class Cortex:
         self._init_schema()
 
     @contextmanager
-    def db(self):
-        conn = sqlite3.connect(self.db_path, timeout=15)
+    def db(self, *, write=False, initializing=False, projection=False):
+        conn = sqlite3.connect(self.db_path, timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=10000")
-            with conn:
-                yield conn
+            conn.execute("PRAGMA foreign_keys=ON")
+            if initializing:
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
+            if conn.total_changes and not projection:
+                conn.execute("UPDATE projection SET revision=revision+1")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self.db() as conn:
-            conn.executescript(
-                """
-                PRAGMA journal_mode=WAL;
+        with self.db(write=True, initializing=True) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > 3:
+                raise ValueError(f"Unsupported Cortex schema version {version}")
+            if version == 3:
+                return
+            # executescript would implicitly commit the migration in Python 3.11.
+            base = """
                 CREATE TABLE IF NOT EXISTS nodes (
                     id TEXT PRIMARY KEY,
                     seq INTEGER NOT NULL UNIQUE,
@@ -157,8 +198,183 @@ class Cortex:
                     ts REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_role_stream_mission ON role_stream(mission_id, id);
-                """
-            )
+            """
+            for sql in base.split(";"):
+                if sql.strip():
+                    conn.execute(sql)
+            for sql in (
+                "ALTER TABLE nodes ADD COLUMN scope TEXT NOT NULL DEFAULT 'mission' CHECK(scope IN ('mission','repo'))",
+                "ALTER TABLE nodes ADD COLUMN authority TEXT NOT NULL DEFAULT 'agent' CHECK(authority IN ('human','system','agent'))",
+                "ALTER TABLE nodes ADD COLUMN confidence TEXT NOT NULL DEFAULT 'hypothesis' CHECK(confidence IN ('hypothesis','verified'))",
+                'ALTER TABLE nodes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))',
+                'ALTER TABLE nodes ADD COLUMN artifact_sha256 TEXT',
+                'ALTER TABLE nodes ADD COLUMN discovered_from TEXT',
+                'ALTER TABLE nodes ADD COLUMN archived_at REAL',
+                'ALTER TABLE events ADD COLUMN mission_id TEXT',
+                "ALTER TABLE events ADD COLUMN scope TEXT NOT NULL DEFAULT 'repo'",
+                'ALTER TABLE events ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0',
+                "ALTER TABLE events ADD COLUMN confidence TEXT NOT NULL DEFAULT 'hypothesis'",
+                "ALTER TABLE events ADD COLUMN authority TEXT NOT NULL DEFAULT 'agent'",
+            ):
+                _, _, table, _, _, column, *_ = sql.split()
+                if column not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(sql)
+            additions = """
+                CREATE INDEX IF NOT EXISTS idx_events_mission_seq
+                    ON events(mission_id, seq);
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    sha256 TEXT PRIMARY KEY,
+                    relpath TEXT NOT NULL UNIQUE,
+                    media_type TEXT NOT NULL,
+                    byte_length INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS obligations (
+                    node_id TEXT PRIMARY KEY REFERENCES nodes(id),
+                    mission_id TEXT REFERENCES missions(id),
+                    source TEXT NOT NULL,
+                    severity TEXT NOT NULL CHECK(severity IN ('blocker','warning')),
+                    state TEXT NOT NULL CHECK(state IN ('open','resolved','waived')),
+                    fingerprint TEXT NOT NULL,
+                    evidence_sha256 TEXT REFERENCES artifacts(sha256),
+                    closed_by TEXT,
+                    closed_at REAL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_open_obligation
+                    ON obligations(mission_id, fingerprint)
+                    WHERE state = 'open';
+
+                CREATE TABLE IF NOT EXISTS candidates (
+                    id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL REFERENCES missions(id),
+                    round INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    base_ref TEXT NOT NULL,
+                    snapshot_hash TEXT NOT NULL,
+                    diff_sha256 TEXT REFERENCES artifacts(sha256),
+                    state TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS attempts (
+                    id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL REFERENCES missions(id),
+                    candidate_id TEXT REFERENCES candidates(id),
+                    role TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    model TEXT,
+                    round INTEGER NOT NULL,
+                    input_seq INTEGER NOT NULL,
+                    outcome TEXT NOT NULL,
+                    failure_fingerprint TEXT,
+                    started_at REAL NOT NULL,
+                    finished_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS controls (
+                    id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL REFERENCES missions(id),
+                    kind TEXT NOT NULL CHECK(kind IN ('cancel','override','steer')),
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    applied_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS projection (
+                    revision INTEGER NOT NULL, rendered INTEGER NOT NULL, rendered_at REAL NOT NULL
+                );
+                INSERT INTO projection SELECT 0,-1,0 WHERE NOT EXISTS (SELECT 1 FROM projection);
+            """
+            for sql in additions.split(";"):
+                if sql.strip():
+                    conn.execute(sql)
+            conn.execute("UPDATE nodes SET scope='repo' WHERE mission_id IS NULL")
+            conn.execute("""
+                UPDATE events SET mission_id=COALESCE(
+                    CASE WHEN json_valid(delta_json) THEN json_extract(delta_json,'$.mission_id') END,
+                    (SELECT mission_id FROM nodes WHERE id=events.node_id))
+            """)
+            conn.execute("UPDATE events SET scope='mission' WHERE mission_id IS NOT NULL")
+            # Some legacy clients supplied mission IDs without registering missions.
+            conn.execute("""
+                INSERT OR IGNORE INTO missions
+                SELECT DISTINCT mission_id,'Legacy mission','failed',0,0,'[]','{}','{}',0,0,NULL
+                FROM nodes WHERE kind='challenge' AND mission_id IS NOT NULL
+            """)
+            for row in conn.execute("SELECT * FROM nodes WHERE kind='challenge' ORDER BY seq"):
+                data = self._row_to_node(row)["payload"]
+                state = "open" if row["status"] == "active" else "resolved"
+                fingerprint = self._fingerprint(data, row["summary"])
+                # Preserve even historical duplicates without losing a blocker.
+                if self._duplicate(conn, row["mission_id"], fingerprint):
+                    fingerprint += ":" + row["id"]
+                conn.execute("""
+                    INSERT INTO obligations(node_id,mission_id,source,severity,state,fingerprint,closed_by,closed_at)
+                    VALUES(?,?,'review',?,?,?,?,?)
+                """, (row["id"], row["mission_id"], data.get("severity", "blocker"), state,
+                      fingerprint, data.get("resolved_by"), time.time() if state == "resolved" else None))
+            conn.execute("PRAGMA user_version=3")
+
+    @staticmethod
+    def _fingerprint(data, summary):
+        return data.get("fingerprint") or sha256_text(compact_json([
+            data.get("target_id"), data.get("severity", "blocker"), summary.strip().casefold()
+        ]))
+
+    @staticmethod
+    def _duplicate(conn, mission_id, fingerprint):
+        return conn.execute("""
+            SELECT n.* FROM obligations o JOIN nodes n ON n.id=o.node_id
+            WHERE o.mission_id IS ? AND o.fingerprint=? AND o.state='open'
+        """, (mission_id, fingerprint)).fetchone()
+
+    def _artifact_path(self, relpath):
+        root = self.synapse_dir / "artifacts"
+        path = self.synapse_dir / relpath
+        if not re.fullmatch(r"artifacts/[0-9a-f]{2}/[0-9a-f]{64}[.][a-z]+", relpath):
+            raise ValueError("Invalid artifact path")
+        if root.resolve() != root or path.resolve() != path:
+            raise ValueError("Artifact symlinks are not allowed")
+        return path
+
+    def store_artifact(self, content: str | bytes, media_type: str = "text/markdown") -> dict:
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        sha = hashlib.sha256(raw).hexdigest()
+        ext = {"text/markdown": "md", "text/plain": "txt", "application/json": "json",
+               "text/x-diff": "diff"}.get(media_type, "bin")
+        rel = f"artifacts/{sha[:2]}/{sha}.{ext}"
+        with self.db(write=True) as conn:
+            prior = conn.execute("SELECT * FROM artifacts WHERE sha256=?", (sha,)).fetchone()
+            path = self._artifact_path(prior["relpath"] if prior else rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                _atomic_write(path, raw)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                raise OSError("Artifact digest mismatch")
+            conn.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)",
+                         (sha, rel, media_type, len(raw), time.time()))
+            return dict(conn.execute("SELECT * FROM artifacts WHERE sha256=?", (sha,)).fetchone())
+
+    def read_artifact(self, artifact_id_or_sha: str) -> dict | None:
+        with self.db() as conn:
+            row = conn.execute("""
+                SELECT * FROM artifacts WHERE sha256=? OR sha256=(
+                    SELECT artifact_sha256 FROM nodes WHERE id=?)
+            """, (artifact_id_or_sha, artifact_id_or_sha)).fetchone()
+        if row is None:
+            return None
+        raw = self._artifact_path(row["relpath"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row["sha256"]:
+            raise OSError("Artifact digest mismatch")
+        try:
+            content = raw.decode("utf-8") if row["media_type"].startswith(("text/", "application/json")) else raw
+        except UnicodeDecodeError:
+            content = raw
+        return {**row, "content": content}
 
     def head_seq(self) -> int:
         with self.db() as conn:
@@ -204,6 +420,13 @@ class Cortex:
         supersedes: list[str] | None = None,
         mission_id: str | None = None,
         render_md: bool = True,
+        scope: str | None = None,
+        authority: str = "agent",
+        confidence: str = "hypothesis",
+        pinned: bool = False,
+        discovered_from: str | None = None,
+        artifact_body: str | bytes | None = None,
+        allow_human: bool = False,
     ) -> dict:
         if kind not in KIND_PREFIXES:
             raise ValueError(f"Invalid kind {kind!r}; expected one of {VALID_KINDS}")
@@ -215,7 +438,38 @@ class Cortex:
         author_role = (author_role or "interactive").strip()
         session_id = (session_id or "interactive").strip()
 
+        scope = ("mission" if mission_id is not None else "repo") if scope is None else scope
+        if scope not in ("repo", "mission") or (scope == "mission") != (mission_id is not None):
+            raise ValueError("Mission scope requires a mission_id and repo scope requires none")
+        if authority not in ("agent", "system", "human") or (authority == "human" and not allow_human):
+            raise ValueError("Invalid or unauthorized authority")
+        if confidence not in ("hypothesis", "verified") or pinned not in (0, 1):
+            raise ValueError("Invalid confidence or pinned flag")
         data = dict(payload or {})
+        obligation = kind in ("obligation", "challenge")
+        if obligation:
+            if data.setdefault("severity", "blocker") not in VALID_SEVERITIES:
+                raise ValueError("Invalid obligation severity")
+            data.setdefault("source", "review" if kind == "challenge" else "discovery")
+            data["fingerprint"] = self._fingerprint(data, summary)
+        bodies = {}
+        if len(summary) > 600:
+            bodies["summary"], summary = summary, summary[:599] + "…"
+        for field in ("output", "proof"):
+            if len(str(data.get(field, ""))) > 600:
+                bodies[field] = data.pop(field)
+        if artifact_body is not None:
+            bodies["body"] = artifact_body
+        sha = None
+        if bodies:
+            if len(bodies) == 1:
+                body = next(iter(bodies.values()))
+                artifact = self.store_artifact(body if isinstance(body, (str, bytes)) else compact_json(body))
+            else:
+                if isinstance(artifact_body, bytes):
+                    bodies["body_sha256"] = self.store_artifact(bodies.pop("body"))["sha256"]
+                artifact = self.store_artifact(compact_json(bodies), "application/json")
+            sha = artifact["sha256"]
         supersede_list = [s.strip() for s in (supersedes or []) if s and s.strip()]
         now_ts = time.time()
         now_iso = utc_now_iso()
@@ -223,20 +477,27 @@ class Cortex:
         if kind == "checkpoint":
             files = sorted({str(f) for f in data.get("files", []) if f})
             data["files"] = files
-            content_hash = sha256_text(f"{topic}\n{summary}\n{','.join(files)}")
-            data["content_hash"] = content_hash
+            data["content_hash"] = sha256_text(compact_json([
+                topic, summary, files, data.get("dirty_hash"), sha, authority, confidence, pinned
+            ]))
 
-        with self.db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.db(write=True) as conn:
+            if obligation:
+                prior = self._duplicate(conn, mission_id, data["fingerprint"])
+                if prior and prior["id"] not in supersede_list:
+                    if supersede_list:
+                        raise ValueError("Duplicate obligation cannot supersede another node")
+                    return {**self._row_to_node(prior), "deduplicated": True}
 
             if kind == "checkpoint":
                 prev_cp = conn.execute(
                     """
                     SELECT * FROM nodes
-                    WHERE kind = 'checkpoint' AND session_id = ? AND status = 'active'
+                    WHERE kind='checkpoint' AND session_id=? AND status='active'
+                      AND mission_id IS ? AND author_engine=? AND archived_at IS NULL
                     ORDER BY seq DESC LIMIT 1
                     """,
-                    (session_id,),
+                    (session_id, mission_id, author_engine),
                 ).fetchone()
                 if prev_cp is not None:
                     prev_payload = json.loads(prev_cp["payload"] or "{}")
@@ -247,48 +508,52 @@ class Cortex:
                     if prev_cp["id"] not in supersede_list:
                         supersede_list.append(prev_cp["id"])
 
+            actually_superseded = list(dict.fromkeys(supersede_list))
+            for old_id in actually_superseded:
+                old = conn.execute("SELECT * FROM nodes WHERE id=?", (old_id,)).fetchone()
+                if not old or old["kind"] != kind or old["status"] != "active" or old["archived_at"]:
+                    raise ValueError(f"Invalid supersede target {old_id}")
+                if authority != "human" and (
+                    old["mission_id"] != mission_id or old["scope"] != scope or old["authority"] == "human"
+                ):
+                    raise ValueError("Incompatible supersede scope or authority")
+                if (old["mission_id"], old["scope"], old["confidence"], old["pinned"], old["authority"]) != (
+                    mission_id, scope, confidence, pinned, authority
+                ):
+                    conn.execute("""
+                        INSERT INTO events(event_type,node_id,author_engine,author_role,session_id,
+                            summary,delta_json,ts,mission_id,scope,pinned,confidence,authority)
+                        VALUES('revoke',?,?,?,?,'Visibility revoked','{}',?,?,?,?,?,?)
+                    """, (old_id, author_engine, author_role, session_id, now_ts, old["mission_id"],
+                          old["scope"], old["pinned"], old["confidence"], old["authority"]))
+
             event_type = "challenge" if kind == "challenge" else "commit"
-            cur = conn.execute(
-                """
-                INSERT INTO events(event_type, node_id, author_engine, author_role, session_id, summary, delta_json, ts)
-                VALUES(?, '', ?, ?, ?, ?, '{}', ?)
-                """,
-                (event_type, author_engine, author_role, session_id, summary, now_ts),
-            )
+            cur = conn.execute("""
+                INSERT INTO events(event_type,node_id,author_engine,author_role,session_id,
+                    summary,delta_json,ts,mission_id,scope,pinned,confidence,authority)
+                VALUES(?,'',?,?,?,?,'{}',?,?,?,?,?,?)
+            """, (event_type, author_engine, author_role, session_id, summary, now_ts,
+                  mission_id, scope, pinned, confidence, authority))
             seq = int(cur.lastrowid)
             node_id = f"{KIND_PREFIXES[kind]}-{seq:04d}"
-
-            actually_superseded: list[str] = []
-            for old_id in dict.fromkeys(supersede_list):
-                exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (old_id,)).fetchone()
-                if exists:
-                    conn.execute(
-                        "UPDATE nodes SET status = 'superseded', superseded_by = ? WHERE id = ?",
-                        (node_id, old_id),
-                    )
-                    actually_superseded.append(old_id)
-
-            conn.execute(
-                """
-                INSERT INTO nodes(
-                    id, seq, kind, topic, summary, payload, status, superseded_by,
-                    author_engine, author_role, session_id, mission_id, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)
-                """,
-                (
-                    node_id,
-                    seq,
-                    kind,
-                    topic,
-                    summary,
-                    compact_json(data),
-                    author_engine,
-                    author_role,
-                    session_id,
-                    mission_id,
-                    now_iso,
-                ),
-            )
+            for old_id in actually_superseded:
+                conn.execute("UPDATE nodes SET status='superseded',superseded_by=? WHERE id=?",
+                             (node_id, old_id))
+                if obligation:
+                    conn.execute("""UPDATE obligations SET state='resolved',closed_by=?,closed_at=?
+                                    WHERE node_id=? AND state='open'""", (node_id, now_ts, old_id))
+            conn.execute("""
+                INSERT INTO nodes(id,seq,kind,topic,summary,payload,status,author_engine,author_role,
+                    session_id,mission_id,created_at,scope,authority,confidence,pinned,artifact_sha256,discovered_from)
+                VALUES(?,?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?)
+            """, (node_id, seq, kind, topic, summary, compact_json(data), author_engine, author_role,
+                  session_id, mission_id, now_iso, scope, authority, confidence, pinned, sha, discovered_from))
+            if obligation:
+                conn.execute("""
+                    INSERT INTO obligations(node_id,mission_id,source,severity,state,fingerprint,evidence_sha256)
+                    VALUES(?,?,?,?,'open',?,?)
+                """, (node_id, mission_id, data["source"], data["severity"], data["fingerprint"],
+                      data.get("evidence_sha256") or sha))
 
             fts_source = " ".join(
                 [
@@ -320,6 +585,7 @@ class Cortex:
                 "files": data.get("files", []),
                 "supersedes": actually_superseded,
                 "mission_id": mission_id,
+                "artifact_sha256": sha,
                 "severity": data.get("severity"),
                 "target_id": data.get("target_id"),
                 "minimal_fix": data.get("minimal_fix"),
@@ -375,78 +641,78 @@ class Cortex:
         )
 
     def resolve(
-        self,
-        challenge_id: str,
-        resolution: str,
-        *,
-        evidence: str = "",
-        author_engine: str,
-        author_role: str = "critic",
-        session_id: str = "interactive",
-        mission_id: str | None = None,
+        self, challenge_id: str, resolution: str, *, evidence: str = "", author_engine: str,
+        author_role: str = "critic", session_id: str = "interactive", mission_id: str | None = None,
+        authority: str = "agent", allow_human: bool = False,
     ) -> dict:
-        challenge_id = (challenge_id or "").strip()
-        resolution = (resolution or "").strip()
-        if not challenge_id or not resolution:
-            raise ValueError("challenge_id and resolution must be non-empty")
-        now_ts = time.time()
-        with self.db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM nodes WHERE id = ?", (challenge_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Unknown challenge id: {challenge_id}")
-            payload = json.loads(row["payload"] or "{}")
-            payload["resolution"] = resolution
+        if authority not in ("agent", "system", "human") or (authority == "human" and not allow_human):
+            raise ValueError("Invalid or unauthorized authority")
+        return self._close_obligation(challenge_id, resolution, "resolved", evidence, author_engine,
+                                      author_role, session_id, mission_id, authority)
+
+    def waive_obligation(self, obligation_id, reason, waived_by="human") -> dict:
+        if not waived_by or not waived_by.strip():
+            raise ValueError("A waiver requires an actor")
+        return self._close_obligation(obligation_id, reason, "waived", "", waived_by, "human",
+                                      "interactive", None, "human")
+
+    def _close_obligation(self, node_id, reason, state, evidence, engine, role, session, mid, authority):
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("A nonempty resolution or waiver reason is required")
+        now = time.time()
+        with self.db(write=True) as conn:
+            row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row or row["kind"] not in ("challenge", "obligation") or row["status"] != "active":
+                raise ValueError("Expected an active challenge or obligation")
+            if authority != "human" and (row["mission_id"] != mid or row["archived_at"] is not None):
+                raise ValueError("Incompatible resolution scope")
+            actor = engine if state == "waived" else f"{engine}/{role}"
+            changed = conn.execute("""
+                UPDATE obligations SET state=?,closed_by=?,closed_at=? WHERE node_id=? AND state='open'
+            """, (state, actor, now, node_id)).rowcount
+            if not changed:
+                raise ValueError("Obligation is not open")
+            payload = self._row_to_node(row)["payload"]
+            payload["waiver_reason" if state == "waived" else "resolution"] = reason
+            payload[state + "_by"] = actor
+            payload[state + "_at"] = utc_now_iso()
             if evidence:
                 payload["resolution_evidence"] = evidence.strip()
-            payload["resolved_by"] = f"{author_engine}/{author_role}"
-            payload["resolved_at"] = utc_now_iso()
-            conn.execute(
-                "UPDATE nodes SET status = 'resolved', payload = ? WHERE id = ?",
-                (compact_json(payload), challenge_id),
-            )
-            mid = mission_id or row["mission_id"]
-            delta_obj = {
-                "id": challenge_id,
-                "kind": "challenge",
-                "topic": f"resolved:{challenge_id}",
-                "summary": resolution,
-                "evidence": (evidence or "").strip(),
-                "mission_id": mid,
-            }
-            cur = conn.execute(
-                """
-                INSERT INTO events(event_type, node_id, author_engine, author_role, session_id, summary, delta_json, ts)
-                VALUES('resolve', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (challenge_id, author_engine, author_role, session_id, resolution, compact_json(delta_obj), now_ts),
-            )
-            seq = int(cur.lastrowid)
-            updated = conn.execute("SELECT * FROM nodes WHERE id = ?", (challenge_id,)).fetchone()
-            result = self._row_to_node(updated)
-            result["resolve_seq"] = seq
-
+            conn.execute("UPDATE nodes SET status=?,payload=? WHERE id=?", (state, compact_json(payload), node_id))
+            delta = {"id": node_id, "kind": row["kind"], "topic": f"{state}:{node_id}",
+                     "summary": reason, "evidence": evidence, "mission_id": row["mission_id"]}
+            cur = conn.execute("""
+                INSERT INTO events(event_type,node_id,author_engine,author_role,session_id,summary,
+                    delta_json,ts,mission_id,scope,pinned,confidence,authority)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, ("waive" if state == "waived" else "resolve", node_id, engine, role, session,
+                  reason, compact_json(delta), now, row["mission_id"], row["scope"], row["pinned"],
+                  row["confidence"], authority))
+            result = {**row, "payload": payload, "status": state, "state": state, "resolve_seq": cur.lastrowid}
         self.render_live_state_md()
         return result
 
-    def active_blockers(self, mission_id: str | None = None) -> list[dict]:
-        query = "SELECT * FROM nodes WHERE kind = 'challenge' AND status = 'active'"
-        params: list = []
-        if mission_id:
-            query += " AND mission_id = ?"
+    @staticmethod
+    def _open_rows(conn, mission_id=None, severity=None):
+        sql = """SELECT n.*,o.node_id,o.state,o.source,o.severity,o.fingerprint,o.evidence_sha256
+                 FROM obligations o JOIN nodes n ON n.id=o.node_id
+                 WHERE o.state='open' AND n.status='active' AND n.archived_at IS NULL"""
+        params = []
+        if mission_id is not None:
+            sql += " AND o.mission_id=?"
             params.append(mission_id)
-        query += " ORDER BY seq ASC"
+        if severity:
+            sql += " AND o.severity=?"
+            params.append(severity)
+        return conn.execute(sql + " ORDER BY n.seq", params)
+
+    def active_blockers(self, mission_id: str | None = None) -> list[dict]:
         with self.db() as conn:
-            rows = conn.execute(query, params).fetchall()
-        out = []
-        for row in rows:
-            node = self._row_to_node(row)
-            if node["payload"].get("severity") == "blocker":
-                out.append(node)
-        return out
+            return [self._row_to_node(r) for r in self._open_rows(conn, mission_id, "blocker")]
 
     def active_contracts(self, mission_id: str | None = None, limit: int = 8) -> list[dict]:
-        query = "SELECT * FROM nodes WHERE kind = 'contract' AND status = 'active'"
+        query = "SELECT * FROM nodes WHERE kind = 'contract' AND status = 'active' AND archived_at IS NULL"
         params: list = []
         if mission_id:
             query += " AND mission_id = ?"
@@ -463,8 +729,8 @@ class Cortex:
         except ValueError:
             delta = {}
         ev_type = ev["event_type"]
-        if ev_type == "resolve":
-            line = f"- [RESOLVED {ev['node_id']} by {ev['author_engine']}/{ev['author_role']}] {ev['summary']}"
+        if ev_type in ("resolve", "waive"):
+            line = f"- [{ev_type.upper()}D {ev['node_id']} by {ev['author_engine']}/{ev['author_role']}] {ev['summary']}"
             if delta.get("evidence"):
                 line += f" (evidence: {str(delta['evidence'])[:160]})"
             return line
@@ -489,145 +755,141 @@ class Cortex:
             extras.append("supersedes=" + ",".join(delta["supersedes"]))
         if delta.get("minimal_fix"):
             extras.append("fix=" + str(delta["minimal_fix"])[:220])
+        if delta.get("artifact_sha256"):
+            extras.append("artifact=" + delta["artifact_sha256"])
         if delta.get("verify_cmd"):
             extras.append("verify_cmd=" + str(delta["verify_cmd"]))
         if extras:
             line += "\n  " + " | ".join(extras)
         return line
 
-    def pull_delta(
-        self,
-        consumer_id: str,
-        *,
-        engine: str,
-        role: str = "interactive",
-        exclude_own_session: str | None = None,
-        include_contracts: bool = False,
-        mission_id: str | None = None,
-        budget_chars: int = 6000,
-        advance_cursor: bool = True,
-    ) -> dict:
-        now_ts = time.time()
+    @staticmethod
+    def _visibility(mode, mission_id, alias="n"):
+        """SQL shared by event replay, mandatory context and both recall paths."""
+        if mode in (None, "auto"):
+            mode = "swarm_builder" if mission_id is not None else "interactive"
+        repo = f"({alias}.scope='repo' AND {alias}.mission_id IS NULL)"
+        if mode == "interactive":
+            return repo, []
+        mission = f"({alias}.scope='mission' AND {alias}.mission_id=?)"
+        trusted = f"({repo} AND ({alias}.pinned=1 OR {alias}.confidence='verified'))"
+        if mode == "swarm_builder":
+            return f"({mission} OR {trusted})", [mission_id]
+        if mode != "blind_reviewer" or alias != "n":
+            raise ValueError(f"Unknown visibility {mode!r}")
+        # A verdict without a registered, matching candidate is not review evidence.
+        return f"""(n.status='active' AND n.archived_at IS NULL
+            AND n.author_role NOT IN ('builder','backend','frontend','creator')
+            AND (({trusted} AND n.kind IN ('contract','finding','decision'))
+              OR ({mission} AND (
+                  (n.kind IN ('contract','decision') AND n.author_role IN ('architect','pm','human'))
+                  OR (n.kind='verdict' AND n.authority='system'
+                      AND COALESCE(json_extract(n.payload,'$.snapshot_hash'),
+                                   json_extract(n.payload,'$.candidate_hash'))=(
+                          SELECT snapshot_hash FROM candidates WHERE mission_id=n.mission_id
+                          ORDER BY created_at DESC, rowid DESC LIMIT 1))
+                  OR n.kind='obligation'))))""", [mission_id]
+
+    def prepare_delta(self, consumer_id, *, engine, role="interactive", exclude_own_session=None,
+                      mission_id=None, visibility="auto", upper_seq=None, include_contracts=False,
+                      budget_chars=6000) -> dict:
+        blind = visibility == "blind_reviewer"
         with self.db() as conn:
-            cursor_row = conn.execute(
-                "SELECT last_seq FROM cursors WHERE consumer_id = ?", (consumer_id,)
-            ).fetchone()
-            last_seq = int(cursor_row["last_seq"]) if cursor_row else 0
-            head_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS head FROM events").fetchone()
-            current_head = int(head_row["head"])
+            cursor = conn.execute("SELECT last_seq FROM cursors WHERE consumer_id=?", (consumer_id,)).fetchone()
+            last = cursor[0] if cursor else 0
+            head = conn.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            upper = head if upper_seq is None else min(head, max(0, int(upper_seq)))
+            visible, params = self._visibility(visibility, mission_id, "n" if blind else "e")
+            sql = f"""SELECT e.* FROM events e JOIN nodes n ON n.id=e.node_id
+                      WHERE e.seq>? AND e.seq<=? AND n.archived_at IS NULL AND {visible}"""
+            if blind:
+                sql += " AND e.seq=n.seq"
+            elif exclude_own_session is not None:
+                sql += " AND NOT (e.author_engine=? AND e.session_id=?)"
+                params.extend((engine, exclude_own_session))
+            events = conn.execute(sql + " ORDER BY e.seq", [last, upper, *params])
+            header = f'<synapse_cortex consumer="{consumer_id}" seq="{last + 1}..{upper}">'
+            footer = "</synapse_cortex>"
+            remaining = budget_chars - len(header) - len(footer) - 1
+            unread = []
+            through = last
+            more = False
+            for event in events:
+                line = self._format_event_line(event)
+                cost = len(line) + 1 + (0 if unread else len("[Unread State Delta]\n"))
+                # One indivisible event may exceed a tiny budget; never starve it.
+                if unread and cost > remaining:
+                    more = True
+                    break
+                unread.append(line)
+                remaining -= cost
+                through = event["seq"]
+            if not more:
+                through = max(last, upper)
 
-            sql = "SELECT * FROM events WHERE seq > ?"
-            params: list = [last_seq]
-            if exclude_own_session:
-                sql += " AND session_id != ?"
-                params.append(exclude_own_session)
-            sql += " ORDER BY seq ASC"
-            external_events = conn.execute(sql, params).fetchall()
-
-            contracts_rows = []
-            if include_contracts or last_seq == 0:
-                c_sql = "SELECT * FROM nodes WHERE kind = 'contract' AND status = 'active'"
-                c_params: list = []
-                if mission_id:
-                    c_sql += " AND mission_id = ?"
-                    c_params.append(mission_id)
-                c_sql += " ORDER BY seq ASC"
-                contracts_rows = conn.execute(c_sql, c_params).fetchall()
-
-            b_sql = "SELECT * FROM nodes WHERE kind = 'challenge' AND status = 'active'"
-            b_params: list = []
-            if mission_id:
-                b_sql += " AND mission_id = ?"
-                b_params.append(mission_id)
-            b_sql += " ORDER BY seq ASC"
-            blocker_nodes = [
-                self._row_to_node(r)
-                for r in conn.execute(b_sql, b_params).fetchall()
-                if json.loads(r["payload"] or "{}").get("severity") == "blocker"
-            ]
-
-            has_contracts = bool(include_contracts and contracts_rows)
-            if not external_events and not has_contracts:
-                if advance_cursor and current_head > last_seq:
-                    conn.execute(
-                        """
-                        INSERT INTO cursors(consumer_id, engine, role, last_seq, updated_at)
-                        VALUES(?, ?, ?, ?, ?)
-                        ON CONFLICT(consumer_id) DO UPDATE SET
-                            engine = excluded.engine,
-                            role = excluded.role,
-                            last_seq = excluded.last_seq,
-                            updated_at = excluded.updated_at
-                        """,
-                        (consumer_id, engine, role, current_head, now_ts),
-                    )
-                return {
-                    "has_delta": False,
-                    "injected_text": "",
-                    "events_count": 0,
-                    "from_seq": last_seq,
-                    "to_seq": current_head,
-                    "est_tokens": 0,
-                }
-
-            open_tag = f'<synapse_cortex consumer="{consumer_id}" seq="{last_seq + 1}..{current_head}">'
-            close_tag = "</synapse_cortex>"
-            sections: list[str] = [open_tag]
-
-            if contracts_rows:
-                sections.append("[Active Contracts]")
-                for row in contracts_rows:
-                    payload = json.loads(row["payload"] or "{}")
-                    line = f"- [{row['id']}] {row['topic']}: {row['summary']}"
-                    if payload.get("verify_cmd"):
-                        line += f" | verify_cmd={payload['verify_cmd']}"
+            sections = []
+            contracts = blockers = 0
+            if include_contracts or unread:
+                predicate, args = self._visibility(visibility, mission_id)
+                # Mandatory context is independent of self-exclusion. Reserve space
+                # for replay first so a long contract cannot stall a cursor.
+                context = conn.execute(f"""
+                    SELECT n.* FROM nodes n LEFT JOIN obligations o ON n.id=o.node_id
+                    WHERE n.seq<=? AND n.archived_at IS NULL AND n.status='active' AND {predicate}
+                      AND ((n.kind='contract' AND ?) OR (o.state='open' AND o.severity='blocker'))
+                    ORDER BY n.kind='contract' DESC, n.seq
+                """, [upper, *args, include_contracts or last == 0])
+                for row in context:
+                    node = self._row_to_node(row)
+                    contract = node["kind"] == "contract"
+                    heading = "[Active Contracts]" if contract else "[Open Blockers]"
+                    line = f"- [{node['id']}] {node['topic']}: {node['summary']}"
+                    field = "verify_cmd" if contract else "minimal_fix"
+                    if node["payload"].get(field):
+                        line += f" | {field}={node['payload'][field]}"
+                    first = not (contracts if contract else blockers)
+                    cost = len(line) + 1 + (len(heading) + 1 if first else 0)
+                    if cost > remaining:
+                        continue
+                    remaining -= cost
+                    if first:
+                        sections.append(heading)
                     sections.append(line)
+                    if contract:
+                        contracts += 1
+                    else:
+                        blockers += 1
+            if unread:
+                sections.extend(["[Unread State Delta]", *unread])
+            header = f'<synapse_cortex consumer="{consumer_id}" seq="{last + 1}..{through}">'
+            injected = "\n".join([header, *sections, footer]) if sections else ""
+        return {"has_delta": bool(injected), "injected_text": injected, "events_count": len(unread),
+                "contracts_count": contracts, "blockers_count": blockers, "from_seq": last,
+                "to_seq": through, "upper_seq": upper, "delivered_through_seq": through,
+                "has_more": more, "est_tokens": estimate_tokens(injected)}
 
-            if blocker_nodes:
-                sections.append("[Open Blockers]")
-                for node in blocker_nodes:
-                    p = node["payload"]
-                    line = f"- [{node['id']} target={p.get('target_id', '')}] {node['summary']}"
-                    if p.get("minimal_fix"):
-                        line += f" | fix={str(p['minimal_fix'])[:220]}"
-                    sections.append(line)
+    def ack_delta(self, consumer_id, through_seq, *, engine="", role="") -> int:
+        with self.db(write=True) as conn:
+            conn.execute("""
+                INSERT INTO cursors(consumer_id,engine,role,last_seq,updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(consumer_id) DO UPDATE SET
+                    engine=COALESCE(NULLIF(excluded.engine,''),engine),
+                    role=COALESCE(NULLIF(excluded.role,''),role),
+                    last_seq=MAX(last_seq,excluded.last_seq),updated_at=excluded.updated_at
+                WHERE excluded.last_seq>last_seq
+            """, (consumer_id, engine, role, max(0, int(through_seq)), time.time()))
+            return conn.execute("SELECT last_seq FROM cursors WHERE consumer_id=?", (consumer_id,)).fetchone()[0]
 
-            if external_events:
-                sections.append("[Unread State Delta]")
-                for ev in external_events:
-                    sections.append(self._format_event_line(ev))
-
-            body = "\n".join(sections)
-            trunc_note = "\n[...truncated; use cortex_recall(query) for details]"
-            max_body = max(200, budget_chars - len(close_tag) - 1)
-            if len(body) > max_body:
-                body = body[: max(0, max_body - len(trunc_note))] + trunc_note
-            injected = body + "\n" + close_tag
-
-            if advance_cursor:
-                conn.execute(
-                    """
-                    INSERT INTO cursors(consumer_id, engine, role, last_seq, updated_at)
-                    VALUES(?, ?, ?, ?, ?)
-                    ON CONFLICT(consumer_id) DO UPDATE SET
-                        engine = excluded.engine,
-                        role = excluded.role,
-                        last_seq = excluded.last_seq,
-                        updated_at = excluded.updated_at
-                    """,
-                    (consumer_id, engine, role, current_head, now_ts),
-                )
-
-        return {
-            "has_delta": True,
-            "injected_text": injected,
-            "events_count": len(external_events),
-            "contracts_count": len(contracts_rows),
-            "blockers_count": len(blocker_nodes),
-            "from_seq": last_seq,
-            "to_seq": current_head,
-            "est_tokens": estimate_tokens(injected),
-        }
+    def pull_delta(self, consumer_id, *, engine, role="interactive", exclude_own_session=None,
+                   include_contracts=False, mission_id=None, budget_chars=6000, advance_cursor=True,
+                   visibility="auto", upper_seq=None) -> dict:
+        pack = self.prepare_delta(consumer_id, engine=engine, role=role, exclude_own_session=exclude_own_session,
+                                  include_contracts=include_contracts, mission_id=mission_id,
+                                  budget_chars=budget_chars, visibility=visibility, upper_seq=upper_seq)
+        if advance_cursor:
+            self.ack_delta(consumer_id, pack["delivered_through_seq"], engine=engine, role=role)
+        return pack
 
     def recall(
         self,
@@ -636,6 +898,9 @@ class Cortex:
         limit: int = 8,
         include_history: bool = False,
         kinds: list[str] | None = None,
+        scope: str | None = None,
+        mission_id: str | None = None,
+        visibility: str | None = None,
     ) -> dict:
         q = (query or "").strip()
         if not q:
@@ -645,18 +910,29 @@ class Cortex:
         reasons: dict[str, list[str]] = {}
 
         with self.db() as conn:
-            status_clause = "" if include_history else " AND status = 'active'"
-            kind_clause = ""
-            kind_params: list = []
+            filters = []
+            params = []
+            if not include_history:
+                filters.extend(["n.status='active'", "n.archived_at IS NULL"])
             if kinds:
-                placeholders = ",".join("?" for _ in kinds)
-                kind_clause = f" AND kind IN ({placeholders})"
-                kind_params = list(kinds)
-
+                filters.append("n.kind IN (" + ",".join("?" for _ in kinds) + ")")
+                params.extend(kinds)
+            if scope is not None:
+                if scope not in ("repo", "mission"):
+                    raise ValueError("Invalid recall scope")
+                filters.append("n.scope=?")
+                params.append(scope)
+            if mission_id is not None or visibility or scope:
+                visible, args = self._visibility(visibility, mission_id)
+                filters.append(visible)
+                params.extend(args)
+                if mission_id is not None or visibility in ("blind_reviewer", "swarm_builder"):
+                    filters.append("n.archived_at IS NULL")
+            where = "".join(" AND " + clause for clause in filters)
             exact_rows = conn.execute(
-                f"SELECT id FROM nodes WHERE (lower(id) = lower(?) OR lower(topic) = lower(?)){status_clause}{kind_clause}",
-                [q, q, *kind_params],
-            ).fetchall()
+                f"SELECT n.id FROM nodes n WHERE (lower(n.id)=lower(?) OR lower(n.topic)=lower(?)){where}",
+                [q, q, *params],
+            )
             for r in exact_rows:
                 scores[r["id"]] = 1.0
                 reasons[r["id"]] = ["exact"]
@@ -667,11 +943,10 @@ class Cortex:
                 fts_sql = (
                     "SELECT n.id, bm25(nodes_fts) AS rank "
                     "FROM nodes_fts JOIN nodes n ON nodes_fts.id = n.id "
-                    f"WHERE nodes_fts MATCH ?{status_clause.replace('status', 'n.status')}"
-                    f"{kind_clause.replace('kind', 'n.kind')} "
+                    f"WHERE nodes_fts MATCH ?{where} "
                     "ORDER BY rank LIMIT 40"
                 )
-                for idx, r in enumerate(conn.execute(fts_sql, [expr, *kind_params]).fetchall()):
+                for idx, r in enumerate(conn.execute(fts_sql, [expr, *params]).fetchall()):
                     scores[r["id"]] = scores.get(r["id"], 0.0) + 1.0 / (20 + idx)
                     reasons.setdefault(r["id"], []).append("fts5")
 
@@ -692,7 +967,7 @@ class Cortex:
     def create_mission(self, goal: str, roles: list[str], max_rounds: int, mission_id: str | None = None) -> dict:
         mid = mission_id or f"M-{uuid4().hex[:8]}"
         now_ts = time.time()
-        with self.db() as conn:
+        with self.db(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO missions(id, goal, state, round, max_rounds, roles_json, sessions_json, metrics_json, started_at)
@@ -737,10 +1012,15 @@ class Cortex:
         if not updates:
             return self.get_mission(mission_id)
         params.append(mission_id)
-        with self.db() as conn:
+        with self.db(write=True) as conn:
+            current = conn.execute("SELECT state,finished_at FROM missions WHERE id=?", (mission_id,)).fetchone()
+            if current is None or current["finished_at"] is not None or current["state"] in (
+                "cancelled", "converged", "escalated", "failed"
+            ):
+                raise ValueError("Mission is missing or already terminal")
             conn.execute(f"UPDATE missions SET {', '.join(updates)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
-        self.render_live_state_md()
+        self.render_live_state_md(force=finished)
         return self._row_to_mission(row)
 
     def get_mission(self, mission_id: str) -> dict | None:
@@ -760,6 +1040,106 @@ class Cortex:
         item["metrics"] = json.loads(item.pop("metrics_json", "{}") or "{}")
         return item
 
+    def archive_mission_nodes(self, mission_id: str) -> int:
+        with self.db(write=True) as conn:
+            count = conn.execute("""
+                UPDATE nodes SET archived_at=? WHERE mission_id=? AND scope='mission'
+                AND pinned=0 AND archived_at IS NULL
+            """, (time.time(), mission_id)).rowcount
+        self.render_live_state_md(force=True)
+        return count
+
+    def recover_orphaned_missions(self) -> list[str]:
+        """Run once at coordinator startup before accepting new work."""
+        with self.db(write=True) as conn:
+            rows = conn.execute("""
+                UPDATE missions SET state=CASE WHEN state='cancelling' THEN 'cancelled' ELSE 'failed' END,
+                    finished_at=?, summary='Coordinator interrupted'
+                WHERE finished_at IS NULL AND state IN ('running','queued','planning','building',
+                    'verifying','reviewing','integrating','cancelling') RETURNING id
+            """, (time.time(),)).fetchall()
+        if rows:
+            self.render_live_state_md(force=True)
+        return [r[0] for r in rows]
+
+    def record_candidate(self, mission_id, round_num, role, base_ref="", snapshot_hash="",
+                         diff_sha256=None, state="created", candidate_id=None) -> dict:
+        with self.db(write=True) as conn:
+            return dict(conn.execute("""
+                INSERT INTO candidates(id,mission_id,round,role,base_ref,snapshot_hash,diff_sha256,state,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?) RETURNING *
+            """, (candidate_id or "C-" + uuid4().hex, mission_id, round_num, role, base_ref,
+                  snapshot_hash, diff_sha256, state, time.time())).fetchone())
+
+    def update_candidate(self, candidate_id, *, state=None, snapshot_hash=None, diff_sha256=None) -> dict:
+        with self.db(write=True) as conn:
+            row = conn.execute("""
+                UPDATE candidates SET state=COALESCE(?,state), snapshot_hash=COALESCE(?,snapshot_hash),
+                    diff_sha256=COALESCE(?,diff_sha256) WHERE id=? RETURNING *
+            """, (state, snapshot_hash, diff_sha256, candidate_id)).fetchone()
+            if not row:
+                raise ValueError("Unknown candidate")
+            return dict(row)
+
+    def get_candidate(self, candidate_id) -> dict | None:
+        with self.db() as conn:
+            row = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_candidates(self, mission_id) -> list[dict]:
+        with self.db() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM candidates WHERE mission_id=? ORDER BY created_at,rowid", (mission_id,))]
+
+    def record_attempt(self, mission_id, role, engine, round_num, input_seq=0, outcome="running",
+                       *, candidate_id=None, model=None, failure_fingerprint=None, started_at=None,
+                       finished_at=None, attempt_id=None) -> dict:
+        with self.db(write=True) as conn:
+            if candidate_id is not None and not conn.execute(
+                "SELECT 1 FROM candidates WHERE id=? AND mission_id=?", (candidate_id, mission_id)
+            ).fetchone():
+                raise ValueError("Candidate does not belong to mission")
+            return dict(conn.execute("""
+                INSERT INTO attempts(id,mission_id,candidate_id,role,engine,model,round,input_seq,
+                    outcome,failure_fingerprint,started_at,finished_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *
+            """, (attempt_id or "T-" + uuid4().hex, mission_id, candidate_id, role, engine, model,
+                  round_num, input_seq, outcome, failure_fingerprint,
+                  time.time() if started_at is None else started_at, finished_at)).fetchone())
+
+    def list_attempts(self, mission_id) -> list[dict]:
+        with self.db() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM attempts WHERE mission_id=? ORDER BY started_at,rowid", (mission_id,))]
+
+    def enqueue_control(self, mission_id, kind, payload=None) -> dict:
+        if kind not in ("cancel", "override", "steer"):
+            raise ValueError("Invalid control kind")
+        with self.db(write=True) as conn:
+            row = conn.execute("""
+                INSERT INTO controls(id,mission_id,kind,payload,state,created_at)
+                VALUES(?,?,?,?,'pending',?) RETURNING *
+            """, ("Q-" + uuid4().hex, mission_id, kind, compact_json(payload or {}), time.time())).fetchone()
+            return self._row_to_node(row)
+
+    def list_controls(self, mission_id, state=None, *, pending_only=False) -> list[dict]:
+        state = "pending" if pending_only else state
+        with self.db() as conn:
+            return [self._row_to_node(r) for r in conn.execute("""
+                SELECT * FROM controls WHERE mission_id=? AND (? IS NULL OR state=?)
+                ORDER BY created_at,rowid
+            """, (mission_id, state, state))]
+
+    def mark_control_applied(self, control_id) -> dict:
+        with self.db(write=True) as conn:
+            row = conn.execute("""
+                UPDATE controls SET state='applied',applied_at=COALESCE(applied_at,?)
+                WHERE id=? RETURNING *
+            """, (time.time(), control_id)).fetchone()
+            if not row:
+                raise ValueError("Unknown control")
+            return self._row_to_node(row)
+
     # --- Live role stream ---
 
     def emit_stream(
@@ -774,7 +1154,7 @@ class Cortex:
         model: str | None = None,
     ) -> int:
         clamped = (text or "").strip()[:600]
-        with self.db() as conn:
+        with self.db(write=True) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO role_stream(mission_id, role, engine, model, status, kind, text, ts)
@@ -804,40 +1184,35 @@ class Cortex:
         with self.db() as conn:
             head_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) AS h FROM events").fetchone()["h"])
             counts_rows = conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM nodes GROUP BY status"
+                "SELECT status, COUNT(*) AS cnt FROM nodes WHERE archived_at IS NULL GROUP BY status"
             ).fetchall()
             status_counts = {r["status"]: int(r["cnt"]) for r in counts_rows}
 
             kind_rows = conn.execute(
-                "SELECT kind, COUNT(*) AS cnt FROM nodes WHERE status = 'active' GROUP BY kind"
+                "SELECT kind, COUNT(*) AS cnt FROM nodes WHERE status = 'active' AND archived_at IS NULL GROUP BY kind"
             ).fetchall()
             active_by_kind = {r["kind"]: int(r["cnt"]) for r in kind_rows}
 
             contracts = [
                 self._row_to_node(r)
                 for r in conn.execute(
-                    "SELECT * FROM nodes WHERE kind = 'contract' AND status = 'active' ORDER BY seq DESC LIMIT 12"
+                    "SELECT * FROM nodes WHERE kind = 'contract' AND status = 'active' AND archived_at IS NULL ORDER BY seq DESC LIMIT 12"
                 ).fetchall()
             ]
-            challenges = [
-                self._row_to_node(r)
-                for r in conn.execute(
-                    "SELECT * FROM nodes WHERE kind = 'challenge' AND status = 'active' ORDER BY seq DESC LIMIT 20"
-                ).fetchall()
-            ]
-            blockers = [c for c in challenges if c["payload"].get("severity") == "blocker"]
-            warnings = [c for c in challenges if c["payload"].get("severity") != "blocker"]
+            obligations = [self._row_to_node(r) for r in self._open_rows(conn)]
+            blockers = [self._row_to_node(r) for r in self._open_rows(conn, severity="blocker")]
+            warnings = [o for o in obligations if o["severity"] == "warning"][-20:][::-1]
 
             n_sql = "SELECT * FROM nodes"
             if not include_superseded:
-                n_sql += " WHERE status = 'active'"
+                n_sql += " WHERE status = 'active' AND archived_at IS NULL"
             n_sql += " ORDER BY seq DESC LIMIT ?"
             recent_nodes = [self._row_to_node(r) for r in conn.execute(n_sql, (recent_limit,)).fetchall()]
 
             superseded_nodes = [
                 self._row_to_node(r)
                 for r in conn.execute(
-                    "SELECT * FROM nodes WHERE status = 'superseded' ORDER BY seq DESC LIMIT 20"
+                    "SELECT * FROM nodes WHERE status = 'superseded' AND archived_at IS NULL ORDER BY seq DESC LIMIT 20"
                 ).fetchall()
             ]
 
@@ -880,6 +1255,9 @@ class Cortex:
             "active_by_kind": active_by_kind,
             "contracts": contracts,
             "blockers": blockers,
+            "obligations": obligations,
+            "open_obligation_count": len(obligations),
+            "open_blocker_count": len(blockers),
             "warnings": warnings,
             "recent_nodes": recent_nodes,
             "superseded_nodes": superseded_nodes,
@@ -888,9 +1266,15 @@ class Cortex:
             "missions": missions,
         }
 
-    def render_live_state_md(self) -> Path:
+    def render_live_state_md(self, force: bool = False) -> Path:
         """Auto-project compact human-readable LIVE_STATE.md (<80 lines). AIs never poll this."""
         try:
+            with self.db() as conn:
+                revision, rendered, previous = conn.execute("SELECT * FROM projection").fetchone()
+                if not force and self.live_state_path.exists() and (
+                    revision == rendered or time.time() - previous < DEBOUNCE_MS / 1000
+                ):
+                    return self.live_state_path
             snap = self.snapshot(recent_limit=12, include_superseded=False)
             lines = [
                 "# Synapse Live State (Read-Only Human Projection)",
@@ -936,9 +1320,12 @@ class Cortex:
                     lines.append(f"- `{m['id']}` [{m['state']}] r{m['round']}/{m['max_rounds']}: {m['goal'][:90]}")
 
             text = "\n".join(lines[:78]) + "\n"
-            tmp = self.live_state_path.with_suffix(".md.tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, self.live_state_path)
+            # Compare and publish under one writer lock, never install a stale render.
+            with self.db(write=True, projection=True) as conn:
+                current, published, _ = conn.execute("SELECT * FROM projection").fetchone()
+                if current == revision and (force or published < current or not self.live_state_path.exists()):
+                    _atomic_write(self.live_state_path, text.encode("utf-8"))
+                    conn.execute("UPDATE projection SET rendered=?,rendered_at=?", (current, time.time()))
         except OSError:
             pass
         return self.live_state_path

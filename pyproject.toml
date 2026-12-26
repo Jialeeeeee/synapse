@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapse-swarm"
+version = "0.3.0"
+description = "Model-agnostic AGY x Codex shared cortex and decoupled role-based Swarm engine with standalone local Mission Control UI."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Jialeeeeee/synapse"
+
+[project.scripts]
+synapse = "synapse:main"
+
+[tool.setuptools]
+py-modules = ["synapse"]
+packages = ["synapse_core"]
+
+[tool.setuptools.package-data]
+synapse_core = ["ui_dist/**/*"]

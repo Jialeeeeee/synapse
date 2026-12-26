@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
-from threading import Thread
 import time
 
 from . import __version__
-from .cortex import Cortex, VALID_KINDS
-from .swarm import SwarmOrchestrator
+from .cortex import VALID_KINDS
+from .control import SynapseControlService
+from .swarm import TERMINAL
+from .roster import VERIFICATION_PROFILE_NAMES
 
 
 TOOLS = [
@@ -109,6 +110,10 @@ TOOLS = [
                 "max_rounds": {"type": "integer", "minimum": 1, "maximum": 6},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 120},
                 "quota_failover": {"type": "boolean"},
+                "strategy": {"type": "string", "enum": ["single", "partitioned", "arena"]},
+                "verification_profile": {"type": "string", "enum": list(VERIFICATION_PROFILE_NAMES)},
+                "verification_targets": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+                "cognitive_pivot": {"type": "boolean"},
             },
             "required": ["goal"],
             "additionalProperties": False,
@@ -127,16 +132,37 @@ TOOLS = [
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
+    {
+        "name": "mission_cancel",
+        "description": "Request cancellation of an active mission.",
+        "inputSchema": {"type": "object", "properties": {"mission_id": {"type": "string"}},
+                        "required": ["mission_id"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "mission_steer",
+        "description": "Relay explicit human guidance to an active mission.",
+        "inputSchema": {"type": "object", "properties": {
+            "mission_id": {"type": "string"}, "text": {"type": "string"},
+            "scope": {"type": "string", "enum": ["mission", "repo"]}, "pinned": {"type": "boolean"}},
+            "required": ["mission_id", "text"], "additionalProperties": False},
+    },
+    {
+        "name": "artifact_read",
+        "description": "Read a registered artifact by node ID or SHA-256.",
+        "inputSchema": {"type": "object", "properties": {"artifact_id_or_sha": {"type": "string"}},
+                        "required": ["artifact_id_or_sha"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True},
+    },
 ]
 
 
 class SynapseMCPServer:
     def __init__(self, caller: str, workdir: Path):
         self.caller = caller
-        self.workdir = Path(workdir).resolve()
-        self.cortex = Cortex(self.workdir)
-        self.orchestrator = SwarmOrchestrator(self.cortex)
-        self._active_results: dict[str, dict] = {}
+        self.control = SynapseControlService(workdir)
+        self.cortex = self.control.cortex
+        self.workdir = self.control.workdir
 
     def _call_tool(self, name: str, args: dict):
         if name == "cortex_commit":
@@ -192,61 +218,36 @@ class SynapseMCPServer:
 
         if name == "cortex_recall":
             return self.cortex.recall(
-                args["query"],
+                args["query"], visibility="interactive",
                 limit=int(args.get("limit", 8)),
                 include_history=bool(args.get("include_history", False)),
             )
 
         if name == "swarm_dispatch":
-            roles = tuple(args["roles"]) if args.get("roles") else None
-            playbook = args.get("playbook")
-            bindings = args.get("bindings") if isinstance(args.get("bindings"), dict) else None
-            all_engine = args.get("all_engine")
-            max_rounds = int(args.get("max_rounds", 2))
-            wait_seconds = max(0, min(int(args.get("wait_seconds", 0)), 120))
-            holder: dict = {"done": False, "result": None, "error": None}
-
-            def _runner():
-                try:
-                    res = self.orchestrator.run_mission(
-                        args["goal"],
-                        roles=roles,
-                        playbook=playbook,
-                        bindings=bindings,
-                        all_engine=all_engine,
-                        verify_cmd=args.get("verify_cmd"),
-                        max_rounds=max_rounds,
-                        quota_failover=bool(args.get("quota_failover", True)),
-                    )
-                    holder["result"] = res
-                    self._active_results[res["mission_id"]] = res
-                except Exception as exc:
-                    holder["error"] = str(exc)
-                finally:
-                    holder["done"] = True
-
-            t = Thread(target=_runner, daemon=True)
-            t.start()
-            deadline = time.monotonic() + wait_seconds
-            while not holder["done"] and time.monotonic() < deadline:
-                time.sleep(0.15)
-            if holder["done"]:
-                if holder["error"]:
-                    raise RuntimeError(holder["error"])
-                return holder["result"]
-            return {"state": "running", "message": "Mission running in background; poll with swarm_status()."}
+            options = dict(args)
+            wait = max(0, min(int(options.pop("wait_seconds", 0)), 120))
+            started = self.control.dispatch_mission(**options)
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                detail = self.control.get_mission_detail(started["mission_id"])
+                if detail["mission"]["state"] in TERMINAL:
+                    return {**detail, "mission_id": started["mission_id"], "state": detail["mission"]["state"],
+                            "converged": detail["mission"]["state"] == "converged"}
+                time.sleep(0.1)
+            return started
 
         if name == "swarm_status":
             mid = args.get("mission_id")
-            if mid:
-                mission = self.cortex.get_mission(mid)
-                if mission is None:
-                    raise ValueError(f"Unknown mission_id: {mid}")
-                return {
-                    "mission": mission,
-                    "active_blockers": self.cortex.active_blockers(mid),
-                }
-            return self.cortex.snapshot()
+            return self.control.get_mission_detail(mid) if mid else self.control.get_state()
+        if name == "mission_cancel":
+            return self.control.cancel_mission(args["mission_id"])
+        if name == "mission_steer":
+            return self.control.steer_mission(**args)
+        if name == "artifact_read":
+            artifact = self.control.get_artifact(args["artifact_id_or_sha"])
+            if not artifact:
+                raise ValueError("Unknown artifact")
+            return artifact
 
         raise KeyError(f"Unknown tool: {name}")
 

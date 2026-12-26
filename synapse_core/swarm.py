@@ -1,1026 +1,879 @@
-"""Decoupled, contract-first multi-role Swarm orchestrator (Role != ModelSlot != Playbook)."""
+"""Single-owner mission scheduling, candidate evaluation and integration."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass, field, replace
 import json
+import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import re
-import shutil
-import subprocess
-from typing import Callable
+import tempfile
+import threading
+import time
+from uuid import uuid4
 
-from .cortex import Cortex, estimate_tokens
-from .engines import (
-    EngineResult,
-    build_runtime_env,
-    discover_executable,
-    is_quota_error,
-    run_agy_turn,
-    run_codex_turn,
-    run_shell_verdict,
+from .cortex import Cortex, compact_json, sha256_text
+from .engines import is_quota_error, run_agy_turn, run_codex_turn
+from .roster import PLAYBOOKS, ModelSlot, load_roster, parse_model_slot, resolve_role, resolve_slot
+from .supervisor import CancellationToken
+from .workspace import (
+    CandidateHandle, CandidateWorkspace, VERIFICATION_PROFILES, _check_path, _copy_file,
+    _entry, _test_evidence, _tree_hash, _validate, parse_legacy_verify_cmd, run_verification,
 )
-from .hooks import git_dirty_files
-from .roster import (
-    DEFAULT_ROLES,
-    PLAYBOOKS,
-    ModelSlot,
-    RoleSpec,
-    load_roster,
-    resolve_role,
-    resolve_slot,
-)
+
+TERMINAL = ("converged", "cancelled", "failed", "escalated")
+_LOCK = threading.Lock()
+
+
+@contextmanager
+def scheduling_lock(cortex):
+    """Serialize short lifecycle decisions across CLI, MCP and HTTP processes."""
+    with _LOCK, (cortex.db_path.parent / "coordinator.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # closing the file releases the OS lock
+
+
+def queue_mission(cortex, goal, roles, max_rounds, mission_id=None):
+    """Publish the owner and queued state in the same transaction."""
+    mid = mission_id or "M-" + uuid4().hex
+    with scheduling_lock(cortex), cortex.db(write=True) as db:
+        db.execute("""INSERT INTO missions
+            (id,goal,state,round,max_rounds,roles_json,sessions_json,metrics_json,started_at)
+            VALUES (?,?,'queued',0,?,?,'{}',?,?)""",
+            (mid, goal, max_rounds, compact_json(roles), compact_json({"owner_pid": os.getpid()}), time.time()))
+    return mid
+
+
+def validate_options(workdir, goal, playbook, roles, strategy, bindings, all_engine,
+                     verification_profile, verification_targets, max_rounds):
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("A goal is required")
+    if type(max_rounds) is not int or not 1 <= max_rounds <= 6:
+        raise ValueError("max_rounds must be between 1 and 6")
+    if strategy not in ("single", "partitioned", "arena") or all_engine not in (None, "agy", "codex"):
+        raise ValueError("Invalid strategy or engine")
+    saved = load_roster(workdir)
+    pb = saved["active_playbook"] if playbook is None else playbook
+    if pb not in PLAYBOOKS:
+        raise ValueError("Unknown playbook")
+    if roles is None:
+        roles = PLAYBOOKS[pb]["roles"]
+    if not isinstance(roles, (tuple, list)) or not roles or not all(isinstance(r, str) for r in roles):
+        raise ValueError("Expected a nonempty role list")
+    roles = [r.strip().lower() for r in roles]
+    if len(set(roles)) != len(roles):
+        raise ValueError("Duplicate role")
+    if bindings is not None and not isinstance(bindings, dict):
+        raise ValueError("Invalid bindings")
+    for role, value in (bindings or {}).items():
+        if (resolve_role(role).phase == "verify") != (parse_model_slot(value).engine == "shell"):
+            raise ValueError("Only tester may run deterministic verification")
+    slots = {r: resolve_slot(r, bindings=bindings, all_engine=all_engine, saved_roster=saved) for r in roles}
+    if verification_targets is not None and not isinstance(verification_targets, list):
+        raise ValueError("Expected a list of verification targets")
+    if verification_profile is not None:
+        _validate(verification_profile, verification_targets or [])
+    elif verification_targets:
+        raise ValueError("Targets require a verification profile")
+    return pb, roles, slots
 
 
 def parse_role_report(text: str) -> dict:
-    """Extract trailing structured ```synapse-json or ```json block; fall back gracefully."""
+    """Only a complete final JSON object constitutes a report."""
     raw = (text or "").strip()
-    parsed = None
-
-    for pattern in (
-        r"```synapse-json\s*(\{.*?\})\s*```",
-        r"```json\s*(\{.*?\})\s*```",
-    ):
-        matches = re.findall(pattern, raw, flags=re.DOTALL | re.IGNORECASE)
-        for candidate in reversed(matches):
-            try:
-                obj = json.loads(candidate)
-                if isinstance(obj, dict):
-                    parsed = obj
-                    break
-            except ValueError:
-                continue
-        if parsed is not None:
-            break
-
-    if parsed is None and raw.startswith("{") and raw.endswith("}"):
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                parsed = obj
-        except ValueError:
-            pass
-
-    if parsed is None:
-        return {
-            "summary": raw[:600] if raw else "(empty response)",
-            "verify_cmd": None,
-            "commits": [],
-            "challenges": [],
-            "resolutions": [],
-            "parsed_json": False,
-        }
-
-    return {
-        "summary": str(parsed.get("summary") or raw[:400]).strip(),
-        "verify_cmd": str(parsed["verify_cmd"]).strip() if parsed.get("verify_cmd") else None,
-        "commits": [c for c in (parsed.get("commits") or []) if isinstance(c, dict)],
-        "challenges": [c for c in (parsed.get("challenges") or []) if isinstance(c, dict)],
-        "resolutions": [r for r in (parsed.get("resolutions") or []) if isinstance(r, dict)],
-        "parsed_json": True,
-    }
-
-
-def _git_status_fingerprint(workdir: Path, git_exe: str | None) -> str:
-    if not git_exe:
-        return ""
+    if raw.endswith("```"):
+        raw = re.split(r"```(?:synapse-json|json)\s*", raw[:-3], flags=re.I)[-1]
     try:
-        proc = subprocess.run(
-            [git_exe, "status", "--porcelain"],
-            cwd=workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3,
-        )
-        lines = [ln for ln in proc.stdout.splitlines() if ".synapse" not in ln]
-        return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    invalid = {"parsed_json": False}
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str) or not data["summary"].strip():
+        return invalid
+    for name in ("commits", "challenges", "resolutions"):
+        items = data.setdefault(name, [])
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            return invalid
+    for item in data["challenges"]:
+        if (item.get("severity", "blocker") not in ("warning", "blocker")
+                or not isinstance(item.get("claim"), str) or not item["claim"].strip()):
+            return invalid
+    for item in data["resolutions"]:
+        if not all(isinstance(item.get(k), str) and item[k].strip() for k in ("challenge_id", "resolution")):
+            return invalid
+    for item in data["commits"]:
+        if not isinstance(item.get("summary"), str) or not item["summary"].strip():
+            return invalid
+    for key in ("acceptance_ids", "passed_acceptance_ids"):
+        ids = data.get(key, [])
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
+            return invalid
+    data["parsed_json"] = True
+    return data
 
 
-def _capture_diff_preview(workdir: Path, git_exe: str | None, max_chars: int = 12000) -> str:
-    """Capture git diff + previews of untracked non-.synapse files for read-only review."""
-    chunks: list[str] = []
-    dirty = git_dirty_files(workdir, git_exe)
-    if git_exe and (workdir / ".git").exists():
-        try:
-            proc = subprocess.run(
-                [git_exe, "diff", "--no-color"],
-                cwd=workdir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if proc.stdout.strip():
-                chunks.append("[git diff]\n" + proc.stdout.strip())
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    if dirty:
-        chunks.append("[dirty/untracked files: " + ", ".join(dirty) + "]")
-        for rel in dirty[:10]:
-            fp = (workdir / rel).resolve()
-            if not fp.is_file() or not str(fp).startswith(str(workdir.resolve())):
-                continue
-            if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".sqlite3", ".db", ".pyc"):
-                continue
-            try:
-                content = fp.read_text(encoding="utf-8", errors="replace")
-                if len(content) > 4000:
-                    content = content[:4000] + "\n...<truncated>"
-                chunks.append(f"--- FILE: {rel} ---\n{content}")
-            except OSError:
-                continue
-
-    combined = "\n\n".join(chunks)
-    if len(combined) > max_chars:
-        combined = combined[:max_chars] + "\n\n[...diff preview truncated]"
-    return combined or "(no file changes detected)"
+def _peer(engine):
+    return "agy" if engine == "codex" else "codex"
 
 
-class WorktreePool:
-    """On-demand ephemeral git worktrees ONLY when >1 writable roles run concurrently."""
+def _invalid(result):
+    return (result.exit_code != 0 or result.error or result.cancelled or result.quota_exhausted
+            or getattr(result, "timed_out", False) or getattr(result, "protocol_error", False)
+            or not getattr(result, "completed", True) or not getattr(result, "protocol_ok", True)
+            or not getattr(result, "protocol_complete", True))
 
-    def __init__(self, primary_workdir: Path, mission_id: str, git_exe: str | None):
-        self.primary = primary_workdir.resolve()
-        self.mission_id = mission_id
-        self.git_exe = git_exe
-        self.base_dir = self.primary / ".synapse" / "worktrees"
-        self.active: dict[str, Path] = {}
 
-    def available(self) -> bool:
-        return bool(self.git_exe and (self.primary / ".git").exists())
+def _digest_directory(root):
+    return _tree_hash({p.relative_to(root).as_posix(): _entry(p) for p in root.rglob("*")
+                       if p.is_symlink() or not p.is_dir()})
 
-    def create(self, role: str) -> Path:
-        wt_path = self.base_dir / f"{self.mission_id}-{role}"
-        wt_path.parent.mkdir(parents=True, exist_ok=True)
-        if wt_path.exists():
-            self.remove_one(wt_path)
-        proc = subprocess.run(
-            [self.git_exe, "worktree", "add", "--detach", str(wt_path), "HEAD"],
-            cwd=self.primary,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=build_runtime_env(),
-            timeout=15,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git worktree add failed for {role}: {proc.stdout}")
-        self.active[role] = wt_path
-        return wt_path
 
-    def collect_changes(self) -> tuple[dict[str, list[str]], list[dict]]:
-        changed_by_role: dict[str, list[str]] = {}
-        file_writers: dict[str, list[tuple[str, str]]] = {}
-        conflicts: list[dict] = []
+@dataclass(frozen=True)
+class _Job:
+    role: str
+    slot: ModelSlot
+    path: Path
+    prompt: str
+    seq: int
+    session: str | None = None
+    consumer: str | None = None
+    candidate_id: str | None = None
 
-        for role, wt in self.active.items():
-            files = git_dirty_files(wt, self.git_exe)
-            changed_by_role[role] = files
-            for rel in files:
-                src = wt / rel
-                if not src.is_file():
-                    continue
-                digest = hashlib.sha256(src.read_bytes()).hexdigest()
-                file_writers.setdefault(rel, []).append((role, digest))
 
-        for rel, writers in file_writers.items():
-            if len({d for _, d in writers}) > 1:
-                conflicts.append({"file": rel, "roles": [r for r, _ in writers]})
-                continue
-            src = self.active[writers[0][0]] / rel
-            dst = self.primary / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+@dataclass(frozen=True)
+class _Answer:
+    job: _Job
+    started: float
+    finished: float
+    outcome: str
+    session: str | None
+    reply: str
+    duration: float
+    error: str = ""
 
-        return changed_by_role, conflicts
 
-    def remove_one(self, wt_path: Path) -> None:
-        if self.git_exe and (self.primary / ".git").exists():
-            subprocess.run(
-                [self.git_exe, "worktree", "remove", "--force", str(wt_path)],
-                cwd=self.primary,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
+@dataclass
+class _Candidate:
+    handle: CandidateHandle
+    engine: str
+    snapshot: dict = field(default_factory=dict)
+    built: bool = True
+    verdict: dict = field(default_factory=lambda: {"outcome": "SKIPPED"})
+    reports: list = field(default_factory=list)
+    reviews_ok: bool = False
+    accepted: bool = True
+    passed_ids: set = field(default_factory=set)
+    blockers: int = 0
 
-    def cleanup(self) -> None:
-        for role in list(self.active.keys()):
-            self.remove_one(self.active.pop(role))
+    @property
+    def digest(self):
+        return self.snapshot["snapshot_hash"]
+
+    @property
+    def simplicity(self):
+        return len(self.snapshot["diff_text"].splitlines())
+
+
+class _Cancelled(Exception):
+    pass
 
 
 class SwarmOrchestrator:
-    """Runs model-neutral, contract-first, delta-fed multi-role Swarm missions."""
-
-    def __init__(
-        self,
-        cortex: Cortex,
-        engine_runner: Callable[..., EngineResult] | None = None,
-        on_progress: Callable[[str], None] | None = None,
-    ):
+    def __init__(self, cortex: Cortex, engine_runner=None, on_progress=None):
         self.cortex = cortex
         self.engine_runner = engine_runner
         self.on_progress = on_progress
-        self.git_exe = discover_executable("git")
 
-    def _emit(self, msg: str) -> None:
-        if self.on_progress:
-            try:
-                self.on_progress(msg)
-            except Exception:
-                pass
-
-    def _peer_llm_engine(self, eng: str) -> str | None:
-        if eng == "codex":
-            return "agy"
-        if eng == "agy":
-            return "codex"
-        return None
-
-    def _invoke(
-        self,
-        *,
-        engine: str,
-        role: str,
-        round_num: int,
-        prompt: str,
-        workdir: Path,
-        session_id: str | None = None,
-        effort: str = "high",
-        model: str | None = None,
-        timeout: int = 240,
-        command: str | None = None,
-        on_event: Callable[[dict], None] | None = None,
-    ) -> EngineResult:
+    def _invoke(self, *, engine, role, round_num, prompt, workdir, session_id=None,
+                effort="high", model=None, timeout=240, command=None, on_event=None, cancel_token=None):
+        kwargs = dict(prompt=prompt, workdir=workdir, session_id=session_id, effort=effort,
+                      model=model, timeout=timeout, on_event=on_event)
         if self.engine_runner is not None:
-            return self.engine_runner(
-                engine=engine,
-                role=role,
-                round_num=round_num,
-                prompt=prompt,
-                workdir=workdir,
-                session_id=session_id,
-                effort=effort,
-                model=model,
-                timeout=timeout,
-                command=command,
-                on_event=on_event,
-            )
-        if engine == "shell":
-            return run_shell_verdict(command or "", workdir, timeout=min(timeout, 120))
-        if engine == "agy":
-            return run_agy_turn(
-                prompt, workdir, session_id=session_id, effort=effort, model=model, timeout=timeout, on_event=on_event
-            )
-        if engine == "codex":
-            return run_codex_turn(
-                prompt, workdir, session_id=session_id, effort=effort, model=model, timeout=timeout, on_event=on_event
-            )
-        raise ValueError(f"Unsupported engine: {engine}")
+            return self.engine_runner(engine=engine, role=role, round_num=round_num, command=command, **kwargs)
+        runner = {"agy": run_agy_turn, "codex": run_codex_turn}[engine]
+        return runner(**kwargs, readonly=not resolve_role(role).writable, cancel_token=cancel_token)
 
-    def _build_prompt(
-        self,
-        *,
-        role: str,
-        charter: str,
-        goal: str,
-        delta_text: str,
-        round_num: int,
-        extra_context: str = "",
-        is_resume: bool = False,
-    ) -> str:
-        schema_hint = (
-            "End your response with ONE fenced block:\n"
-            "```synapse-json\n"
-            "{\n"
-            '  "summary": "1-2 sentence outcome",\n'
-            '  "verify_cmd": "deterministic shell test command (architect only, else omit/null)",\n'
-            '  "commits": [{"kind": "contract|finding|decision|artifact", "topic": "short-topic", "summary": "concise fact", "files": ["path"], "supersedes": []}],\n'
-            '  "challenges": [{"target_id": "A-0002", "severity": "blocker|warning", "claim": "specific defect", "proof": "line/evidence", "minimal_fix": "minimal fix"}],\n'
-            '  "resolutions": [{"challenge_id": "X-0005", "resolution": "how fixed", "evidence": "test/diff proof"}]\n'
-            "}\n"
-            "```"
-        )
-        parts: list[str] = []
-        if not is_resume:
-            parts.append(f"[ROLE: {role.upper()}]\n{charter}")
-            parts.append(f"[MISSION GOAL]\n{goal}")
-        else:
-            parts.append(
-                f"[ROUND {round_num} DELTA UPDATE — role={role.upper()}] "
-                "Address only the open blockers/failures below. Keep changes minimal."
-            )
-        if delta_text:
-            parts.append(delta_text)
-        if extra_context:
-            parts.append(extra_context)
-        parts.append("[OUTPUT CONTRACT]\n" + schema_hint)
-        return "\n\n".join(parts)
+    def run_mission(self, goal: str, *, roles=None, playbook=None, bindings=None, all_engine=None,
+                    verify_cmd=None, max_rounds=4, use_worktrees=True, turn_timeout=240,
+                    quota_failover=True, strategy: str = "single", verification_profile: str | None = None,
+                    verification_targets: list[str] | None = None, cancel_token: CancellationToken | None = None,
+                    mission_id: str | None = None, cognitive_pivot: bool = True, stagnation_rounds: int = 2):
+        # The legacy use_worktrees flag never grants access to the primary.
+        c = self.cortex
+        mid = mission_id
+        existing = c.get_mission(mid) if mid else None
+        if existing and existing["state"] not in ("running", "queued", "cancelling"):
+            raise ValueError("Mission already started or terminal")
+        try:
+            pb, names, slots = validate_options(c.workdir, goal, playbook, roles, strategy, bindings,
+                                               all_engine, verification_profile, verification_targets, max_rounds)
+        except Exception as exc:
+            if existing:
+                c.update_mission(mid, state="failed", finished=True, summary=str(exc))
+            raise
+        if not existing:
+            mid = queue_mission(c, goal, names, max_rounds, mid)
+        state, reason, run = "failed", "Coordinator interrupted", None
+        try:
+            run = _Mission(self, mid, goal, pb, names, slots, strategy, max_rounds, turn_timeout,
+                           quota_failover, cognitive_pivot, stagnation_rounds, cancel_token or CancellationToken(),
+                           verification_profile, verification_targets, verify_cmd)
+            state, reason = run.execute()
+        except _Cancelled:
+            state, reason = "cancelled", "Cancellation requested"
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        finally:
+            with scheduling_lock(c):
+                if run and (run.token.is_cancelled() or c.get_mission(mid)["state"] == "cancelling"):
+                    state, reason = "cancelled", "Cancellation requested"
+                if state == "cancelled":
+                    c.update_mission(mid, state="cancelling")
+                    for control in c.list_controls(mid, pending_only=True):
+                        if control["kind"] == "cancel":
+                            c.mark_control_applied(control["id"])
+                metrics = run.metrics(state) if run else {}
+                c.update_mission(mid, state=state, summary=reason, finished=True,
+                                 metrics=metrics, sessions=run.sessions if run else {})
+            c.emit_stream(mid, "coordinator", "system", state, "done", reason)
+        result = dict(state=state, mission_id=mid, playbook=pb, goal=goal, max_rounds=max_rounds,
+                      converged=state == "converged", summary=reason, metrics=metrics,
+                      active_blockers=c.active_blockers(mid))
+        if run:
+            result.update(rounds_used=run.rnd, sessions=run.sessions, turns=run.turns,
+                          resolved_bindings={k: v.to_spec() for k, v in run.slots.items()},
+                          critic_engine=run.slots[run.reviewers[0]].engine if run.reviewers else None,
+                          verify_cmd=run.command, verification_outcome=run.outcome,
+                          test_passed=run.outcome == "PASS", failovers=run.failovers,
+                          exhausted_engines=sorted(run.exhausted))
+        return result
 
-    def _ingest_report(
-        self,
-        report: dict,
-        *,
-        engine: str,
-        role: str,
-        session_id: str,
-        mission_id: str,
-        default_kind: str,
-        auto_files: list[str] | None = None,
-        allow_challenges: bool = False,
-        allow_resolutions: bool = False,
-    ) -> list[str]:
-        committed_ids: list[str] = []
-        valid_commit_kinds = {"contract", "finding", "decision", "artifact"}
 
-        if allow_resolutions:
-            for res in report.get("resolutions", []):
-                cid = str(res.get("challenge_id") or "").strip()
-                desc = str(res.get("resolution") or "").strip()
-                if cid and desc:
-                    try:
-                        self.cortex.resolve(
-                            cid,
-                            desc,
-                            evidence=str(res.get("evidence") or ""),
-                            author_engine=engine,
-                            author_role=role,
-                            session_id=session_id,
-                            mission_id=mission_id,
-                        )
-                        committed_ids.append(f"resolved:{cid}")
-                    except ValueError:
-                        pass
+class _Mission:
+    def __init__(self, orch, mid, goal, pb, names, slots, strategy, rounds, timeout,
+                 failover, pivot, stagnation, token, profile, targets, command):
+        self.started = time.monotonic()
+        self.orch, self.c, self.mid, self.goal = orch, orch.cortex, mid, goal
+        self.strategy, self.rounds, self.timeout, self.token = strategy, rounds, timeout, token
+        self.failover, self.pivot, self.stagnation = failover, pivot, max(2, stagnation)
+        self.required = PLAYBOOKS[pb]["verification_required"] or strategy == "arena"
+        self.mock_tester = "tester" in names and orch.engine_runner is not None
+        self.profile, self.targets, self.command = profile, targets or [], command
+        self.slots = {r: slots[r][0] for r in names}
+        self.pins = {r for r in names if slots[r][1]}
+        self.planners = [r for r in names if resolve_role(r).phase == "plan"]
+        self.builders = [r for r in names if resolve_role(r).phase == "build"]
+        self.reviewers = sorted(r for r in names if resolve_role(r).phase == "review")
+        engines = {self.slots[r].engine for r in self.builders}
+        for r in self.reviewers:
+            if resolve_role(r).name == "red_team" and r not in self.pins and len(engines) == 1:
+                self.slots[r] = ModelSlot(_peer(next(iter(engines))))
+        self.rnd = self.revision = 0
+        self.sessions, self.history, self.overrides = {}, {}, {}
+        self.turns, self.arena, self.failovers, self.progress = [], [], [], []
+        self.pivoted, self.exhausted, self.findings = set(), set(), set()
+        self.criteria, self.guidance = set(), []
+        self.outcome, self.first_verified = "SKIPPED", None
+        self.naive, self.transcript = 0, len(goal)
+        self.previous = None
 
-        commits = report.get("commits", [])
-        for c in commits:
-            k = str(c.get("kind") or default_kind).strip().lower()
-            if k not in valid_commit_kinds:
-                k = default_kind
-            topic = str(c.get("topic") or f"{role}-output").strip()
-            summary = str(c.get("summary") or report.get("summary") or "").strip()
-            if not summary:
-                continue
-            payload = {}
-            c_files = c.get("files") if isinstance(c.get("files"), list) else []
-            merged_files = sorted({str(f) for f in (c_files + (auto_files or [])) if f})
-            if merged_files:
-                payload["files"] = merged_files
-            if k == "contract" and report.get("verify_cmd"):
-                payload["verify_cmd"] = report["verify_cmd"]
-            supersedes = c.get("supersedes") if isinstance(c.get("supersedes"), list) else []
-            node = self.cortex.commit(
-                k,
-                topic=topic,
-                summary=summary,
-                author_engine=engine,
-                author_role=role,
-                session_id=session_id,
-                payload=payload,
-                supersedes=supersedes,
-                mission_id=mission_id,
-            )
-            committed_ids.append(node["id"])
+    def controls(self):
+        for item in self.c.list_controls(self.mid, pending_only=True):
+            data = item["payload"]
+            if item["kind"] == "cancel":
+                self.token.cancel()
+            elif item["kind"] == "override":
+                role = data["role"]
+                self.slots[role] = parse_model_slot(data.get("binding") or data)
+                self.overrides[role] = data
+                self.sessions.pop(role, None)
+                self.history.pop(role, None)
+            elif item["kind"] == "steer":
+                self.guidance.append(data["text"])
+                self.revision += 1
+                self.history.clear()
+            self.c.mark_control_applied(item["id"])
+        if self.token.is_cancelled() or self.c.get_mission(self.mid)["state"] == "cancelling":
+            raise _Cancelled
 
-        if not commits and default_kind in valid_commit_kinds and not allow_challenges:
-            payload = {}
-            if auto_files:
-                payload["files"] = sorted(set(auto_files))
-            if default_kind == "contract" and report.get("verify_cmd"):
-                payload["verify_cmd"] = report["verify_cmd"]
-            node = self.cortex.commit(
-                default_kind,
-                topic=f"{role}-summary",
-                summary=report.get("summary") or f"{role} completed",
-                author_engine=engine,
-                author_role=role,
-                session_id=session_id,
-                payload=payload,
-                mission_id=mission_id,
-            )
-            committed_ids.append(node["id"])
+    def phase(self, state):
+        with scheduling_lock(self.c):
+            self.controls()
+            self.c.update_mission(self.mid, state=state, round_num=self.rnd, sessions=self.sessions)
+        if self.orch.on_progress:
+            self.orch.on_progress(f"[{self.mid}] {state} (round {self.rnd})")
 
-        if allow_challenges:
-            for ch in report.get("challenges", []):
-                sev = str(ch.get("severity") or "warning").strip().lower()
-                if sev not in ("blocker", "warning"):
-                    sev = "warning"
-                claim = str(ch.get("claim") or "").strip()
-                if not claim:
-                    continue
-                node = self.cortex.challenge(
-                    target_id=str(ch.get("target_id") or "diff"),
-                    severity=sev,
-                    claim=claim,
-                    proof=str(ch.get("proof") or ""),
-                    minimal_fix=str(ch.get("minimal_fix") or ""),
-                    author_engine=engine,
-                    author_role=role,
-                    session_id=session_id,
-                    mission_id=mission_id,
-                )
-                committed_ids.append(node["id"])
+    def stream(self, role, engine, kind, text, status="acting"):
+        self.c.emit_stream(self.mid, role, engine, status, kind, text)
 
-        return committed_ids
+    def prompt(self, role, evidence):
+        spec = resolve_role(role)
+        charter = spec.charter.replace("shell `verify_cmd`", "verification profile")
+        rules = ("Return one JSON object with nonempty summary, commits [{kind,topic,summary,files}], "
+                 "challenges [{target_id,severity,claim,proof,minimal_fix}], resolutions "
+                 "[{challenge_id,resolution,evidence}]. Use empty lists when applicable. ")
+        if spec.phase == "plan":
+            rules += (f"Specify verification: {{profile, targets}} using {list(VERIFICATION_PROFILES)}. "
+                      "List acceptance_ids for mandatory criteria. ")
+        if spec.phase == "review":
+            rules += ("Read only. Evaluate independently. No MCP, modifications or other sessions. "
+                      "Return challenges even if empty, acceptance_criteria_satisfied and passed_acceptance_ids. ")
+        return f"{charter}\n{rules}\nGoal: {self.goal}\nGuidance: {compact_json(self.guidance)}\n{evidence}"
 
-    def _plan_default_kind(self, spec: RoleSpec) -> str:
-        if spec.name == "scout":
-            return "finding"
-        if spec.name == "pm":
-            return "decision"
-        return "contract"
-
-    def run_mission(
-        self,
-        goal: str,
-        *,
-        roles: tuple[str, ...] | list[str] | None = None,
-        playbook: str | None = None,
-        bindings: dict[str, str | dict | ModelSlot] | None = None,
-        all_engine: str | None = None,
-        verify_cmd: str | None = None,
-        max_rounds: int = 2,
-        use_worktrees: bool = True,
-        turn_timeout: int = 240,
-        quota_failover: bool = True,
-    ) -> dict:
-        saved_roster = load_roster(self.cortex.workdir)
-        chosen_playbook = playbook or saved_roster.get("active_playbook") or "code-delivery"
-        if chosen_playbook not in PLAYBOOKS:
-            raise ValueError(f"Unknown playbook {chosen_playbook!r}; valid: {list(PLAYBOOKS)}")
-
-        raw_roles = list(roles) if roles is not None else list(PLAYBOOKS[chosen_playbook]["roles"])
-        role_entries: list[tuple[str, RoleSpec]] = []
-        for r in raw_roles:
-            key = r.strip().lower()
-            if not key:
-                continue
-            spec = resolve_role(key)
-            role_entries.append((key, spec))
-
-        if not role_entries:
-            raise ValueError("Mission requires at least one role")
-
-        # Resolve ModelSlot per role (Role != Model!)
-        resolved_slots: dict[str, ModelSlot] = {}
-        pinned_flags: dict[str, bool] = {}
-        for role_key, spec in role_entries:
-            slot, pinned = resolve_slot(
-                role_key,
-                bindings=bindings,
-                all_engine=all_engine,
-                saved_roster=saved_roster,
-            )
-            resolved_slots[role_key] = slot
-            pinned_flags[role_key] = pinned
-
-        # Optional engine diversity fallback ONLY for unpinned red_team/critic roles
-        build_engines = {
-            resolved_slots[rk].engine
-            for rk, sp in role_entries
-            if sp.phase == "build" and resolved_slots[rk].engine in ("agy", "codex")
-        }
-        for role_key, spec in role_entries:
-            if spec.name == "red_team" and not pinned_flags[role_key]:
-                if build_engines == {"codex"}:
-                    resolved_slots[role_key] = ModelSlot("agy", None, spec.default_slot.effort)
-                elif build_engines == {"agy"}:
-                    resolved_slots[role_key] = ModelSlot("codex", None, spec.default_slot.effort)
-
-        max_rounds = max(1, min(int(max_rounds), 6))
-        role_keys = [rk for rk, _ in role_entries]
-        mission = self.cortex.create_mission(goal, role_keys, max_rounds)
-        mid = mission["id"]
-        sessions: dict[str, str] = {}
-        role_engine_sessions: dict[tuple[str, str], str] = {}
-        exhausted_engines: set[str] = set()
-        failovers: list[dict] = []
-        turns_log: list[dict] = []
-        actual_prompt_chars = 0
-        raw_transcript_chars = len(goal)
-        naive_full_transcript_chars = 0
-        discovered_verify_cmd = verify_cmd
-
-        review_roles = [rk for rk, sp in role_entries if sp.phase == "review"]
-        primary_critic_engine = (
-            resolved_slots[review_roles[0]].engine if review_roles else None
-        )
-
-        self._emit(
-            f"[{mid}] Mission started (playbook={chosen_playbook}, roles={role_keys}, "
-            f"bindings={ {k: v.to_spec() for k, v in resolved_slots.items()} })"
-        )
-
-        def record_turn(
-            role_name: str,
-            round_num: int,
-            res: EngineResult,
-            committed: list[str],
-            *,
-            save_session: bool = True,
-        ) -> None:
-            nonlocal actual_prompt_chars, raw_transcript_chars, naive_full_transcript_chars
-            if res.engine != "shell":
-                actual_prompt_chars += res.prompt_chars
-                naive_full_transcript_chars += raw_transcript_chars
-            raw_transcript_chars += res.reply_chars
-            turns_log.append(
-                {
-                    "role": role_name,
-                    "engine": res.engine,
-                    "model": resolved_slots[role_name].model if role_name in resolved_slots else None,
-                    "round": round_num,
-                    "session_id": res.session_id,
-                    "exit_code": res.exit_code,
-                    "duration_sec": res.duration_sec,
-                    "prompt_chars": res.prompt_chars,
-                    "reply_chars": res.reply_chars,
-                    "est_prompt_tokens": estimate_tokens("x" * res.prompt_chars) if res.prompt_chars else 0,
-                    "committed": committed,
-                    "error": res.error,
-                    "quota_exhausted": bool(res.quota_exhausted),
-                }
-            )
-            if save_session and res.session_id:
-                sessions[role_name] = res.session_id
-                role_engine_sessions[(role_name, res.engine)] = res.session_id
-
-        def _make_stream_cb(role_name: str, eng: str, model_name: str | None) -> Callable[[dict], None]:
-            def _cb(ev: dict) -> None:
-                kind = str(ev.get("kind") or "step")
-                status = str(ev.get("status") or ("thinking" if kind in ("thinking", "session") else "acting"))
-                text = str(ev.get("text") or ev.get("step_type") or kind)
-                self.cortex.emit_stream(mid, role_name, eng, status, kind, text, model=model_name)
-            return _cb
-
-        def _run_llm_role(
-            *,
-            role_key: str,
-            spec: RoleSpec,
-            round_num: int,
-            target_dir: Path,
-            include_contracts_on_fresh: bool = False,
-            extra_context: str = "",
-        ) -> tuple[str, EngineResult]:
-            slot = resolved_slots[role_key]
-            active_engine = slot.engine
-            active_model = slot.model
-
-            if quota_failover and active_engine in exhausted_engines:
-                alt = self._peer_llm_engine(active_engine)
-                if alt and alt not in exhausted_engines:
-                    active_engine = alt
-                    active_model = None
-
-            prior_sid = role_engine_sessions.get((role_key, active_engine))
-            consumer = f"swarm:{mid}:{role_key}:{active_engine}"
-            delta = self.cortex.pull_delta(
-                consumer,
-                engine=active_engine,
-                role=role_key,
-                exclude_own_session=prior_sid,
-                include_contracts=(include_contracts_on_fresh or not prior_sid),
-                mission_id=mid,
-            )
-            prompt = self._build_prompt(
-                role=role_key,
-                charter=spec.charter,
-                goal=goal,
-                delta_text=delta["injected_text"],
-                round_num=round_num,
-                extra_context=extra_context,
-                is_resume=bool(prior_sid),
-            )
-            self.cortex.emit_stream(
-                mid, role_key, active_engine, "thinking", "start",
-                f"Round {round_num}: starting {spec.label} ({active_engine}{':' + active_model if active_model else ''})",
-                model=active_model,
-            )
-            self._emit(
-                f"[{mid}] {'Phase 0' if round_num == 0 else f'Round {round_num}'}: "
-                f"{role_key} ({active_engine}, resume={bool(prior_sid)}) ..."
-            )
-            res = self._invoke(
-                engine=active_engine,
-                role=role_key,
-                round_num=round_num,
-                prompt=prompt,
-                workdir=target_dir,
-                session_id=prior_sid,
-                effort=slot.effort,
-                model=active_model,
-                timeout=turn_timeout,
-                on_event=_make_stream_cb(role_key, active_engine, active_model),
-            )
-
-            hit_quota = (res.quota_exhausted or is_quota_error(res.error)) and not res.reply.strip()
-            if hit_quota and quota_failover:
-                exhausted_engines.add(active_engine)
-                record_turn(role_key, round_num, res, [], save_session=False)
-                alt = self._peer_llm_engine(active_engine)
-                if alt and alt not in exhausted_engines:
-                    self.cortex.commit(
-                        "decision",
-                        topic=f"quota-failover:{active_engine}->{alt}",
-                        summary=(
-                            f"{active_engine} hit usage limit on role '{role_key}'; "
-                            f"auto-failing over to isolated {alt} session with Cortex state intact."
-                        ),
-                        author_engine="synapse",
-                        author_role="router",
-                        session_id=f"swarm:{mid}:router",
-                        mission_id=mid,
-                    )
-                    self.cortex.emit_stream(
-                        mid, role_key, alt, "thinking", "failover",
-                        f"Quota hit on {active_engine}; hot-swapped to isolated {alt} session.",
-                    )
-                    failovers.append(
-                        {
-                            "round": round_num,
-                            "role": role_key,
-                            "from_engine": active_engine,
-                            "to_engine": alt,
-                            "reason": (res.error or "")[:240],
-                        }
-                    )
-                    self._emit(f"[{mid}] QUOTA FAILOVER on {role_key}: {active_engine} -> {alt}")
-                    alt_consumer = f"swarm:{mid}:{role_key}:{alt}"
-                    alt_delta = self.cortex.pull_delta(
-                        alt_consumer,
-                        engine=alt,
-                        role=role_key,
-                        include_contracts=True,
-                        mission_id=mid,
-                    )
-                    alt_prompt = self._build_prompt(
-                        role=role_key,
-                        charter=spec.charter,
-                        goal=goal,
-                        delta_text=alt_delta["injected_text"],
-                        round_num=round_num,
-                        extra_context=extra_context,
-                        is_resume=False,
-                    )
-                    res = self._invoke(
-                        engine=alt,
-                        role=role_key,
-                        round_num=round_num,
-                        prompt=alt_prompt,
-                        workdir=target_dir,
-                        session_id=None,
-                        effort=slot.effort,
-                        model=None,
-                        timeout=turn_timeout,
-                        on_event=_make_stream_cb(role_key, alt, None),
-                    )
-                    return alt, res
-
-            return active_engine, res
-
-        # --- Phase 0: Plan roles (pm, scout, architect) ---
-        plan_entries = [(rk, sp) for rk, sp in role_entries if sp.phase == "plan"]
-        for role_key, spec in plan_entries:
-            used_engine, res = _run_llm_role(
-                role_key=role_key,
-                spec=spec,
-                round_num=0,
-                target_dir=self.cortex.workdir,
-                include_contracts_on_fresh=(spec.name in ("architect", "pm")),
-            )
-            consumer = f"swarm:{mid}:{role_key}:{used_engine}"
-            if res.error and not res.reply.strip():
-                self.cortex.emit_stream(mid, role_key, used_engine, "error", "error", res.error[:260])
-                self.cortex.commit(
-                    "decision",
-                    topic=f"{role_key}-error",
-                    summary=f"{role_key} failed: {res.error}",
-                    author_engine=used_engine,
-                    author_role=role_key,
-                    session_id=res.session_id or consumer,
-                    mission_id=mid,
-                )
-                record_turn(role_key, 0, res, [], save_session=False)
-                metrics = self._compute_metrics(0, turns_log, actual_prompt_chars, naive_full_transcript_chars, len(failovers))
-                self.cortex.update_mission(
-                    mid, state="failed", round_num=0, sessions=sessions, metrics=metrics,
-                    summary=f"{role_key} error: {res.error}", finished=True,
-                )
-                return {
-                    "mission_id": mid,
-                    "playbook": chosen_playbook,
-                    "state": "failed",
-                    "converged": False,
-                    "rounds_used": 0,
-                    "error": res.error,
-                    "resolved_bindings": {k: v.to_spec() for k, v in resolved_slots.items()},
-                    "turns": turns_log,
-                    "metrics": metrics,
-                    "failovers": failovers,
-                    "exhausted_engines": sorted(exhausted_engines),
-                    "active_blockers": self.cortex.active_blockers(mid),
-                }
-
-            report = parse_role_report(res.reply)
-            if spec.name == "architect" and not discovered_verify_cmd and report.get("verify_cmd"):
-                discovered_verify_cmd = report["verify_cmd"]
-            committed = self._ingest_report(
-                report,
-                engine=used_engine,
-                role=role_key,
-                session_id=res.session_id or consumer,
-                mission_id=mid,
-                default_kind=self._plan_default_kind(spec),
-            )
-            self.cortex.emit_stream(
-                mid, role_key, used_engine, "done", "done",
-                f"{report['summary'][:240]} -> {committed}",
-            )
-            record_turn(role_key, 0, res, committed)
-            self._emit(f"[{mid}] {role_key} ({used_engine}) done ({res.duration_sec}s) -> {committed}")
-
-        # --- Phase 1..K: Build -> Verify (0-token shell) -> Review ---
-        build_entries = [(rk, sp) for rk, sp in role_entries if sp.phase == "build"]
-        verify_entries = [(rk, sp) for rk, sp in role_entries if sp.phase == "verify"]
-        review_entries = [(rk, sp) for rk, sp in role_entries if sp.phase == "review"]
-
-        final_state = "escalated"
-        rounds_used = 0
-        last_verdict_passed = not bool(verify_entries)
-
-        for rnd in range(1, max_rounds + 1):
-            rounds_used = rnd
-            self.cortex.update_mission(mid, round_num=rnd, sessions=sessions)
-
-            # Build roles
-            if build_entries:
-                parallel_wt = use_worktrees and len(build_entries) > 1
-                wt_pool = WorktreePool(self.cortex.workdir, mid, self.git_exe) if parallel_wt else None
-                use_pool = bool(wt_pool and wt_pool.available())
-
-                def _run_builder(entry: tuple[str, RoleSpec]) -> tuple[str, str, EngineResult, Path]:
-                    rk, sp = entry
-                    target_dir = wt_pool.create(rk) if use_pool else self.cortex.workdir
-                    used_eng, b_res = _run_llm_role(
-                        role_key=rk,
-                        spec=sp,
-                        round_num=rnd,
-                        target_dir=target_dir,
-                        include_contracts_on_fresh=(rnd == 1),
-                    )
-                    return rk, used_eng, b_res, target_dir
-
+    def worker(self, job, telemetry):
+        """Workers own no ledger, routing, session or score updates."""
+        def notify(event):
+            # Only public tool activity is streamed during a turn. In
+            # particular, partial reviewer reports never cross the barrier.
+            if event.get("kind") in ("tool", "file_change"):
                 try:
-                    results: list[tuple[str, str, EngineResult, Path]] = []
-                    if use_pool:
-                        with ThreadPoolExecutor(max_workers=len(build_entries)) as pool:
-                            futs = [pool.submit(_run_builder, entry) for entry in build_entries]
-                            for fut in as_completed(futs):
-                                results.append(fut.result())
-                        changed_map, conflicts = wt_pool.collect_changes()
-                        for conf in conflicts:
-                            self.cortex.challenge(
-                                target_id=conf["file"],
-                                severity="blocker",
-                                claim=f"Parallel worktree conflict on {conf['file']} between {conf['roles']}",
-                                minimal_fix="Reconcile changes into a single consistent file.",
-                                author_engine="swarm",
-                                author_role="worktree-pool",
-                                session_id=f"swarm:{mid}:wt",
-                                mission_id=mid,
-                            )
+                    telemetry.put_nowait((job.role, job.slot.engine, event["kind"], str(event.get("text", ""))))
+                except Full:
+                    pass  # The final report and attempt are always durable.
+
+        start = time.time()
+        try:
+            result = self.orch._invoke(engine=job.slot.engine, role=job.role, round_num=self.rnd,
+                                       prompt=job.prompt, workdir=job.path, session_id=job.session,
+                                       model=job.slot.model, effort=job.slot.effort, timeout=self.timeout,
+                                       cancel_token=self.token, on_event=notify)
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            return _Answer(job, start, time.time(), "ERROR", None, "", time.time() - start, str(exc))
+        if result.cancelled:
+            outcome = "CANCELLED"
+        elif result.quota_exhausted or is_quota_error(result.error):
+            outcome = "QUOTA"
+        elif _invalid(result):
+            outcome = "ERROR"
+        elif not (report := parse_role_report(result.reply))["parsed_json"]:
+            outcome = "PROTOCOL_ERROR"
+        elif (report.get("success", True) is not True or report.get("error")
+              or report.get("cancelled") or report.get("timed_out")
+              or str(report.get("outcome", "")).upper() in ("FAIL", "FAILED", "ERROR", "CANCELLED")):
+            outcome = "ERROR"
+        else:
+            outcome = "PASS"
+        return _Answer(job, start, time.time(), outcome, result.session_id, result.reply,
+                       result.duration_sec, result.error or "")
+
+    def batch(self, jobs):
+        for job in jobs:
+            self.stream(job.role, job.slot.engine, "thinking", f"Round {self.rnd}", "thinking")
+        telemetry = Queue(maxsize=128)
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [pool.submit(self.worker, j, telemetry) for j in jobs]
+            next_check = time.monotonic() + 0.5
+            while not all(f.done() for f in futures) or not telemetry.empty():
+                try:
+                    self.stream(*telemetry.get(timeout=0.05))
+                except Empty:
+                    pass
+                # Another CLI/MCP process can enqueue a cancellation without
+                # access to this process's token. Leave routing until the barrier.
+                if time.monotonic() >= next_check:
+                    if any(i["kind"] == "cancel" for i in self.c.list_controls(self.mid, pending_only=True)):
+                        self.token.cancel()
+                    next_check = time.monotonic() + 0.5
+        # All workers have exited. Never ingest in completion order.
+        return [f.result() for f in futures]
+
+    def record(self, answer, fingerprint=None):
+        job = answer.job
+        if answer.outcome not in ("PASS", "NOT_REQUIRED") and not fingerprint:
+            fingerprint = sha256_text(answer.outcome + answer.error)
+        self.c.record_attempt(self.mid, job.role, job.slot.engine, self.rnd, job.seq, answer.outcome,
+                              candidate_id=job.candidate_id, model=job.slot.model, failure_fingerprint=fingerprint,
+                              started_at=answer.started, finished_at=answer.finished)
+        self.turns.append(dict(role=job.role, engine=job.slot.engine, round=self.rnd, outcome=answer.outcome,
+                               prompt_chars=len(job.prompt), reply_chars=len(answer.reply), duration_sec=answer.duration))
+        self.naive += self.transcript + len(job.prompt)
+        self.transcript += len(answer.reply)
+        if answer.outcome == "PASS":
+            if job.consumer:
+                self.c.ack_delta(job.consumer, job.seq, engine=job.slot.engine, role=job.role)
+            if answer.session and resolve_role(job.role).writable:
+                self.sessions[job.role] = answer.session
+        elif answer.outcome == "CANCELLED":
+            self.token.cancel()
+        self.stream(job.role, job.slot.engine, "done", answer.error or answer.outcome,
+                    "done" if answer.outcome in ("PASS", "NOT_REQUIRED") else "error")
+
+    def switch(self, answer):
+        job = answer.job
+        role, engine = job.role, job.slot.engine
+        self.exhausted.add(engine)
+        other = _peer(engine)
+        if (not self.failover or other in self.exhausted or
+                (role in self.overrides and not self.overrides[role].get("allow_failover"))):
+            return False
+        self.slots[role] = ModelSlot(other)
+        self.sessions.pop(role, None)
+        self.history.pop(role, None)
+        self.failovers.append(dict(role=role, from_engine=engine, to_engine=other, round=self.rnd))
+        self.c.commit("decision", f"quota-failover:{engine}->{other}", f"Quota failover for {role}",
+                      mission_id=self.mid, author_engine="system", author_role="coordinator", authority="system")
+        self.stream(role, other, "failover", f"{engine} -> {other}")
+        return True
+
+    def ingest(self, answer, report, *, planning=False, review=False):
+        role = answer.job.role
+        author = dict(mission_id=self.mid, author_engine=answer.job.slot.engine, author_role=role,
+                      session_id=answer.session or self.mid)
+        if not review:
+            for node in report["commits"] or [{"summary": report["summary"]}]:
+                kind = node.get("kind", "contract" if planning else "artifact")
+                if kind not in ("contract", "decision", "finding", "artifact") or (not planning and kind == "contract"):
+                    kind = "finding"
+                self.c.commit(kind, node.get("topic") or role, node["summary"],
+                              payload={k: node[k] for k in ("files", "evidence") if k in node},
+                              artifact_body=node.get("body"), **author)
+        if review:
+            for item in report["resolutions"]:
+                cid = item["challenge_id"]
+                if cid in self.review_obligations:
+                    self.c.resolve(cid, item["resolution"], evidence=item.get("evidence", ""), **author)
+                    self.review_obligations.remove(cid)
+        for finding in report["challenges"]:
+            node = self.c.challenge(finding.get("target_id") or "general", finding.get("severity", "blocker"),
+                                    finding["claim"], proof=finding.get("proof", ""),
+                                    minimal_fix=finding.get("minimal_fix", ""), **author)
+            self.stream(role, answer.job.slot.engine, "obligation", node["summary"])
+
+    def delta_job(self, role, handle, slot, upper, *, planning=False, arena=False):
+        consumer = f"{self.mid}:{role}:{slot.engine}"
+        session = None if planning or arena else self.sessions.get(role)
+        clean = role in self.pivoted or arena or role in self.overrides
+        if clean:
+            consumer += f":fresh:{handle.id}"
+        delta = self.c.prepare_delta(consumer, engine=slot.engine, role=role, upper_seq=upper,
+                                     mission_id=self.mid, include_contracts=True, exclude_own_session=session,
+                                     visibility="blind_reviewer" if clean else "swarm_builder")
+        evidence = delta["injected_text"]
+        if self.previous and not arena:
+            evidence += "\nCurrent diff:\n" + self.previous.snapshot["diff_text"]
+            evidence += "\nVerification:\n" + compact_json(self.previous.verdict)
+        if not planning:
+            evidence += "\nOpen obligations: " + compact_json(self.obligations())
+            evidence += "\nAcceptance IDs: " + compact_json(sorted(self.criteria))
+        return _Job(role, slot, handle.path, self.prompt(role, evidence), delta["to_seq"], session,
+                    consumer, None if planning else handle.id)
+
+    def plan(self):
+        for role in self.planners:
+            while True:
+                self.controls()
+                h = self.ws.create_candidate(self.mid, 0, role)
+                job = self.delta_job(role, h, self.slots[role], self.c.head_seq(), planning=True)
+                answer, = self.batch([job])
+                self.record(answer)
+                self.ws.cleanup_candidate(h)
+                if answer.outcome == "QUOTA" and self.switch(answer):
+                    continue
+                if answer.outcome != "PASS":
+                    return False
+                report = parse_role_report(answer.reply)
+                self.ingest(answer, report, planning=True)
+                self.criteria.update(report.get("acceptance_ids", []))
+                if not self.profile and not self.command:
+                    verify = report.get("verification") or {}
+                    if verify:
+                        self.profile, self.targets = verify["profile"], verify.get("targets", [])
+                        _validate(self.profile, self.targets)
                     else:
-                        for entry in build_entries:
-                            results.append(_run_builder(entry))
-                        changed_map = {
-                            rk: git_dirty_files(self.cortex.workdir, self.git_exe) for rk, _ in build_entries
-                        }
-
-                    for rk, used_eng, b_res, _ in results:
-                        consumer = f"swarm:{mid}:{rk}:{used_eng}"
-                        if b_res.error and not b_res.reply.strip():
-                            self.cortex.emit_stream(mid, rk, used_eng, "error", "error", b_res.error[:260])
-                            record_turn(rk, rnd, b_res, [], save_session=False)
-                            self.cortex.challenge(
-                                target_id=rk,
-                                severity="blocker",
-                                claim=f"Builder {rk} failed: {b_res.error}",
-                                author_engine=used_eng,
-                                author_role=rk,
-                                session_id=b_res.session_id or consumer,
-                                mission_id=mid,
-                            )
-                            continue
-                        report = parse_role_report(b_res.reply)
-                        committed = self._ingest_report(
-                            report,
-                            engine=used_eng,
-                            role=rk,
-                            session_id=b_res.session_id or consumer,
-                            mission_id=mid,
-                            default_kind="artifact",
-                            auto_files=changed_map.get(rk, []),
-                        )
-                        self.cortex.emit_stream(
-                            mid, rk, used_eng, "done", "done",
-                            f"{report['summary'][:240]} -> {committed}",
-                        )
-                        record_turn(rk, rnd, b_res, committed)
-                        self._emit(f"[{mid}] {rk} ({used_eng}) r{rnd} done ({b_res.duration_sec}s) -> {committed}")
-                finally:
-                    if use_pool and wt_pool:
-                        wt_pool.cleanup()
-
-            # Verify roles (deterministic shell, 0 LLM tokens)
-            for v_key, _ in verify_entries:
-                if discovered_verify_cmd:
-                    self.cortex.emit_stream(mid, v_key, "shell", "acting", "tool", f"Running: {discovered_verify_cmd}")
-                    self._emit(f"[{mid}] Round {rnd}: {v_key} (shell) `{discovered_verify_cmd}` ...")
-                    t_res = self._invoke(
-                        engine="shell",
-                        role=v_key,
-                        round_num=rnd,
-                        prompt=discovered_verify_cmd,
-                        workdir=self.cortex.workdir,
-                        timeout=turn_timeout,
-                        command=discovered_verify_cmd,
-                    )
-                    passed = t_res.exit_code == 0
-                    last_verdict_passed = passed
-                    tail = t_res.reply.strip()[-1200:]
-                    summary = f"{'PASS' if passed else 'FAIL'} (exit {t_res.exit_code}): {discovered_verify_cmd}"
-                    v_node = self.cortex.commit(
-                        "verdict",
-                        topic=f"test:r{rnd}",
-                        summary=summary,
-                        author_engine="shell",
-                        author_role=v_key,
-                        session_id=f"swarm:{mid}:{v_key}",
-                        payload={
-                            "passed": passed,
-                            "exit_code": t_res.exit_code,
-                            "verify_cmd": discovered_verify_cmd,
-                            "output": tail,
-                        },
-                        mission_id=mid,
-                    )
-                    self.cortex.emit_stream(
-                        mid, v_key, "shell", "done" if passed else "error", "verdict", summary
-                    )
-                    record_turn(v_key, rnd, t_res, [v_node["id"]])
-                    self._emit(f"[{mid}] {v_key} r{rnd}: {'PASS' if passed else 'FAIL'} ({t_res.duration_sec}s)")
-                else:
-                    last_verdict_passed = True
-                    v_node = self.cortex.commit(
-                        "verdict",
-                        topic=f"test:r{rnd}",
-                        summary="SKIPPED (no verify_cmd provided)",
-                        author_engine="shell",
-                        author_role=v_key,
-                        session_id=f"swarm:{mid}:{v_key}",
-                        payload={"passed": True, "exit_code": 0, "skipped": True},
-                        mission_id=mid,
-                    )
-                    self.cortex.emit_stream(mid, v_key, "shell", "done", "verdict", "SKIPPED (no verify_cmd)")
-                    self._emit(f"[{mid}] {v_key} r{rnd}: skipped (no verify_cmd)")
-
-            # Review roles (creative_reviewer, red_team / critic) — read-only
-            if review_entries:
-                diff_preview = _capture_diff_preview(self.cortex.workdir, self.git_exe)
-                for r_key, r_spec in review_entries:
-                    fp_before = _git_status_fingerprint(self.cortex.workdir, self.git_exe)
-                    used_rev_eng, c_res = _run_llm_role(
-                        role_key=r_key,
-                        spec=r_spec,
-                        round_num=rnd,
-                        target_dir=self.cortex.workdir,
-                        include_contracts_on_fresh=(rnd == 1),
-                        extra_context=f"[CURRENT WORKSPACE DIFF & FILES — READ-ONLY REVIEW]\n{diff_preview}",
-                    )
-                    consumer = f"swarm:{mid}:{r_key}:{used_rev_eng}"
-                    fp_after = _git_status_fingerprint(self.cortex.workdir, self.git_exe)
-                    if fp_before and fp_after and fp_before != fp_after:
-                        self.cortex.commit(
-                            "decision",
-                            topic="reviewer-readonly-violation",
-                            summary=f"Warning: working tree changed during read-only {r_key} turn.",
-                            author_engine=used_rev_eng,
-                            author_role=r_key,
-                            session_id=c_res.session_id or consumer,
-                            mission_id=mid,
-                        )
-
-                    if c_res.error and not c_res.reply.strip():
-                        self.cortex.emit_stream(mid, r_key, used_rev_eng, "error", "error", c_res.error[:260])
-                        record_turn(r_key, rnd, c_res, [], save_session=False)
-                        self.cortex.challenge(
-                            target_id=r_key,
-                            severity="warning",
-                            claim=f"Reviewer {r_key} errored: {c_res.error}",
-                            author_engine=used_rev_eng,
-                            author_role=r_key,
-                            session_id=c_res.session_id or consumer,
-                            mission_id=mid,
-                        )
-                    else:
-                        report = parse_role_report(c_res.reply)
-                        committed = self._ingest_report(
-                            report,
-                            engine=used_rev_eng,
-                            role=r_key,
-                            session_id=c_res.session_id or consumer,
-                            mission_id=mid,
-                            default_kind="decision",
-                            allow_challenges=True,
-                            allow_resolutions=True,
-                        )
-                        self.cortex.emit_stream(
-                            mid, r_key, used_rev_eng, "done", "done",
-                            f"{report['summary'][:240]} -> {committed}",
-                        )
-                        record_turn(r_key, rnd, c_res, committed)
-                        self._emit(f"[{mid}] {r_key} ({used_rev_eng}) r{rnd} done ({c_res.duration_sec}s) -> {committed}")
-
-            open_blockers = self.cortex.active_blockers(mid)
-            if last_verdict_passed and not open_blockers:
-                final_state = "converged"
-                self._emit(f"[{mid}] CONVERGED in round {rnd}!")
+                        self.command = report.get("verify_cmd")
                 break
-            if rnd < max_rounds:
-                self._emit(
-                    f"[{mid}] Round {rnd} not converged (test_pass={last_verdict_passed}, blockers={len(open_blockers)}); looping..."
-                )
+        if not self.profile and self.command:
+            parsed = parse_legacy_verify_cmd(self.command)
+            if parsed:
+                self.profile, self.targets = parsed
+        return True
 
-        open_blockers = self.cortex.active_blockers(mid)
-        metrics = self._compute_metrics(rounds_used, turns_log, actual_prompt_chars, naive_full_transcript_chars, len(failovers))
-        summary_text = (
-            f"{final_state.upper()} in {rounds_used}/{max_rounds} round(s); "
-            f"test_pass={last_verdict_passed}; open_blockers={len(open_blockers)}"
-            + (f"; failovers={len(failovers)}" if failovers else "")
-        )
-        self.cortex.update_mission(
-            mid,
-            state=final_state,
-            round_num=rounds_used,
-            sessions=sessions,
-            metrics=metrics,
-            summary=summary_text,
-            finished=True,
-        )
-        return {
-            "mission_id": mid,
-            "playbook": chosen_playbook,
-            "goal": goal,
-            "state": final_state,
-            "converged": final_state == "converged",
-            "rounds_used": rounds_used,
-            "max_rounds": max_rounds,
-            "critic_engine": primary_critic_engine,
-            "resolved_bindings": {k: v.to_spec() for k, v in resolved_slots.items()},
-            "verify_cmd": discovered_verify_cmd,
-            "test_passed": last_verdict_passed,
-            "sessions": sessions,
-            "turns": turns_log,
-            "metrics": metrics,
-            "failovers": failovers,
-            "exhausted_engines": sorted(exhausted_engines),
-            "active_blockers": open_blockers,
-            "summary": summary_text,
-        }
+    def new(self, role, engine, *, carry=True):
+        h = self.ws.create_candidate(self.mid, self.rnd, role)
+        if carry and self.previous:
+            self.copy_changes(self.previous, h, self.previous.snapshot["changed_files"])
+        self.c.record_candidate(self.mid, self.rnd, role, h.base_ref, candidate_id=h.id, state="building")
+        return _Candidate(h, engine)
 
-    def _compute_metrics(
-        self,
-        rounds_used: int,
-        turns_log: list[dict],
-        actual_prompt_chars: int,
-        naive_full_transcript_chars: int,
-        failovers_count: int = 0,
-    ) -> dict:
-        ratio = (
-            round(actual_prompt_chars / naive_full_transcript_chars, 3)
-            if naive_full_transcript_chars > 0
-            else 1.0
-        )
-        return {
-            "rounds_used": rounds_used,
-            "turns_count": len(turns_log),
-            "llm_turns": sum(1 for t in turns_log if t["engine"] != "shell"),
-            "zero_token_turns": sum(1 for t in turns_log if t["engine"] == "shell"),
-            "failovers_count": failovers_count,
-            "actual_prompt_chars": actual_prompt_chars,
-            "naive_full_transcript_chars": naive_full_transcript_chars,
-            "compression_ratio": ratio,
-            "total_duration_sec": round(sum(t["duration_sec"] for t in turns_log), 2),
-        }
+    @staticmethod
+    def copy_changes(source, dest, files):
+        for name in sorted(files, key=lambda n: -len(Path(n).parts)):
+            path = _check_path(dest.path, name)
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+        for name in files:
+            if name in source.snapshot["deleted_files"]:
+                continue
+            path = _check_path(dest.path, name)
+            if path.is_dir():
+                path.rmdir()
+            _copy_file(_check_path(source.handle.path, name), path)
+
+    def freeze(self, candidate, state=None):
+        snap = candidate.snapshot = self.ws.snapshot_candidate(candidate.handle)
+        sha = self.c.store_artifact(snap["diff_text"], "text/x-diff")["sha256"]
+        self.c.update_candidate(candidate.handle.id, snapshot_hash=candidate.digest, diff_sha256=sha,
+                                state=state or ("built" if candidate.built else "failed"))
+        if snap["changed_files"]:
+            self.stream(candidate.handle.role, candidate.engine, "file_change", ", ".join(snap["changed_files"]))
+
+    def build(self):
+        arena = self.strategy == "arena"
+        split = self.strategy == "partitioned" and len(self.builders) > 1
+        if arena:
+            candidates = [self.new(self.builders[0], e, carry=False) for e in ("agy", "codex")]
+        elif split:
+            candidates = [self.new(r, self.slots[r].engine) for r in self.builders]
+        else:
+            candidates = [self.new(self.builders[0], self.slots[self.builders[0]].engine)]
+        # A single candidate has one writer at a time. Parallel writers always
+        # have independent directories, including on a quota retry.
+        for role in ([None] if split else self.builders):
+            self.controls()
+            upper = self.c.head_seq()
+            live = [x for x in candidates if x.built]
+            if not live:
+                break
+            jobs = []
+            for x in live:
+                name = role or x.handle.role
+                slot = self.slots[name]
+                if arena and slot.engine != x.engine:
+                    slot = ModelSlot(x.engine)
+                jobs.append(self.delta_job(name, x.handle, slot, upper, arena=arena))
+            answers = self.batch(jobs)
+            for answer in answers:
+                self.record(answer)
+            for x, answer in zip(live, answers):
+                if answer.outcome != "PASS":
+                    x.built = False
+                    if answer.outcome == "QUOTA" and not arena and self.switch(answer):
+                        for old in candidates:
+                            self.freeze(old, "discarded")
+                        return self.build()
+                else:
+                    report = parse_role_report(answer.reply)
+                    x.accepted &= all(report.get(k, True) is True for k in ("acceptance_criteria_satisfied", "passed"))
+                    if not arena:
+                        self.ingest(answer, report)
+                    else:
+                        x.blockers += sum(f.get("severity", "blocker") == "blocker" for f in report["challenges"])
+        for x in candidates:
+            self.freeze(x)
+        if not split or not all(x.built for x in candidates):
+            return candidates
+        combined = self.new("partitioned", "system")
+        owners = {}
+        for x in candidates:
+            # Compare to the round input, so a deletion of a file introduced
+            # in an earlier round is also a real change.
+            names = set(x.snapshot["changed_files"])
+            if self.previous:
+                names.update(self.previous.snapshot["changed_files"])
+            for name in sorted(names):
+                entry = _entry(x.handle.path / name)
+                if self.previous and entry == _entry(self.previous.handle.path / name):
+                    continue
+                if name in owners and owners[name] != entry:
+                    raise ValueError(f"Conflicting partitions: {name}")
+                owners[name] = entry
+                if entry is None and name not in x.snapshot["deleted_files"]:
+                    _check_path(combined.handle.path, name).unlink(missing_ok=True)
+                else:
+                    self.copy_changes(x, combined.handle, [name])
+            combined.accepted &= x.accepted
+            combined.passed_ids.update(x.passed_ids)
+            self.c.update_candidate(x.handle.id, state="partition")
+        self.freeze(combined)
+        return [combined]
+
+    def mock_verdict(self, path):
+        cmd = self.command or compact_json({"profile": self.profile, "targets": self.targets})
+        res = self.orch._invoke(engine="shell", role="tester", round_num=self.rnd, prompt=cmd,
+                                command=cmd, workdir=path, timeout=self.timeout, cancel_token=self.token)
+        if res.cancelled:
+            self.token.cancel()
+        try:
+            data = json.loads(res.reply)
+        except ValueError:
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        output = data.get("output") or res.error or res.reply
+        outcome = data.get("outcome", res.reply.strip().upper())
+        if _invalid(res):
+            outcome = ("FAIL" if res.exit_code > 0 and not res.error and not res.cancelled
+                       and not getattr(res, "timed_out", False) else "ERROR")
+        elif outcome == "NOT_REQUIRED" or not res.reply.strip() or data.get("error") or data.get("timed_out"):
+            outcome = "ERROR"
+        elif outcome not in ("PASS", "FAIL", "ERROR", "SKIPPED"):
+            positive, _ = _test_evidence(self.profile or "python-unittest", output)
+            if data.get("passed") is False:
+                outcome = "FAIL"
+            elif data.get("passed") is True or positive or outcome in ("OK", "PASSED"):
+                outcome = "PASS"
+            else:
+                outcome = "ERROR"
+        ids = data.get("failing_test_ids") or getattr(res, "failing_test_ids", None)
+        if not ids:
+            ids = _test_evidence(self.profile or "python-unittest", output)[1]
+        if not ids and outcome == "FAIL":
+            count = re.search(r"(\d+)\s+(?:failed|failures?)|failures=(\d+)", output, re.I)
+            if count:
+                ids = [f"failure-{i}" for i in range(min(10000, int(count[1] or count[2])))]
+        if outcome == "PASS" and (ids or data.get("passed") is False or data.get("exit_code", 0) != 0):
+            outcome = "FAIL"
+        return dict(outcome=outcome, output=output, exit_code=res.exit_code,
+                    failing_test_ids=ids, duration_sec=res.duration_sec)
+
+    def verify(self, x):
+        start, seq = time.time(), self.c.head_seq()
+        verdict = {"outcome": "SKIPPED", "output": "No allowed verification configured"}
+        if x.built:
+            if self.profile or self.mock_tester or (self.command and self.orch.engine_runner is not None):
+                # Generated files and test side effects must never enter the candidate.
+                check = self.ws.create_candidate(self.mid, self.rnd, "tester")
+                self.copy_changes(x, check, x.snapshot["changed_files"])
+                if self.ws.snapshot_candidate(check)["snapshot_hash"] != x.digest:
+                    raise RuntimeError("Verification input differs from candidate")
+                if self.orch.engine_runner is not None:
+                    verdict = self.mock_verdict(check.path)
+                    if not self.profile and not self.command and verdict["outcome"] == "PASS":
+                        verdict["outcome"] = "SKIPPED"
+                else:
+                    verdict = run_verification(self.profile, self.targets, cwd=check.path,
+                                               timeout=self.timeout, cancel_token=self.token)
+                self.ws.cleanup_candidate(check)
+                if (verdict["outcome"] not in ("PASS", "FAIL", "ERROR", "SKIPPED")
+                        or verdict.get("timed_out") or verdict.get("cancelled") or verdict.get("error")
+                        or verdict.get("snapshot_hash", x.digest) != x.digest
+                        or (verdict["outcome"] == "PASS" and verdict.get("exit_code") != 0)):
+                    verdict["outcome"] = "ERROR"
+            elif not self.required and not self.command:
+                verdict = {"outcome": "NOT_REQUIRED"}
+        x.verdict = verdict
+        outcome = verdict["outcome"]
+        if outcome == "PASS" and self.first_verified is None:
+            self.first_verified = time.monotonic() - self.started
+        payload = dict(verdict, snapshot_hash=x.digest, candidate_id=x.handle.id, profile=self.profile)
+        self.c.commit("verdict", "verification", f"{outcome} {x.digest}", mission_id=self.mid,
+                      author_role="tester", author_engine="shell", authority="system", payload=payload)
+        job = _Job("tester", ModelSlot("shell"), x.handle.path, "", seq, candidate_id=x.handle.id)
+        fp = sha256_text(compact_json([outcome, sorted(verdict.get("failing_test_ids", []))]))
+        self.record(_Answer(job, start, time.time(), outcome, None, verdict.get("output", ""),
+                            verdict.get("duration_sec", 0)), fp if outcome == "FAIL" else None)
+        self.stream("tester", "shell", "verdict", outcome)
+
+    def obligations(self, upper=None):
+        with self.c.db() as db:
+            return [dict(id=r["id"], claim=r["summary"], severity=r["severity"], fingerprint=r["fingerprint"])
+                    for r in self.c._open_rows(db, self.mid) if upper is None or r["seq"] <= upper]
+
+    def evidence(self, x, upper, obligations):
+        delta = self.c.prepare_delta(f"blind:{x.handle.id}", engine="system", role="reviewer",
+                                     mission_id=self.mid, visibility="blind_reviewer",
+                                     upper_seq=upper, include_contracts=True, budget_chars=1_000_000)
+        # Cortex's legacy verdict filter refers to the latest candidate. In
+        # Arena that can be a sibling. Project structured contract rows at
+        # the frozen watermark and attach only this candidate's verdict.
+        context = delta["injected_text"]
+        if self.strategy == "arena" or delta["has_more"]:
+            predicate, params = self.c._visibility("blind_reviewer", self.mid)
+            with self.c.db() as db:
+                context = [dict(r) for r in db.execute(f"""SELECT n.id,n.kind,n.topic,n.summary FROM nodes n
+                    WHERE n.seq<=? AND {predicate} AND n.kind IN ('contract','decision','finding')
+                    ORDER BY n.seq""", [delta["upper_seq"], *params])]
+        return compact_json(dict(upper_seq=delta["upper_seq"], context=context, obligations=obligations,
+                                 acceptance_ids=sorted(self.criteria), snapshot_hash=x.digest,
+                                 verification=x.verdict)) + "\nCandidate diff:\n" + x.snapshot["diff_text"]
+
+    def review(self, candidates):
+        upper = self.c.head_seq()
+        obligations = self.obligations(upper)
+        self.review_obligations = {o["id"] for o in obligations}
+        with ExitStack() as stack:
+            jobs, owners, before = [], [], {}
+            for x in candidates:
+                if not x.built:
+                    continue
+                pack = self.evidence(x, upper, obligations)
+                tree = self.ws._scan(x.handle.path)
+                if _tree_hash(tree) != x.digest:
+                    raise RuntimeError("Review input differs from verified snapshot")
+                x.reviews_ok = True
+                for role in self.reviewers:
+                    # No repository metadata, configured workspace MCP servers,
+                    # peer output or conversational history in the review room.
+                    room = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="synapse-review-"))).resolve()
+                    for name in tree:
+                        if not {".agents", ".codex", ".gemini"}.intersection(p.lower() for p in Path(name).parts):
+                            _copy_file(_check_path(x.handle.path, name), room / name)
+                    before[room] = _digest_directory(room)
+                    jobs.append(_Job(role, self.slots[role], room, self.prompt(role, pack), upper,
+                                     candidate_id=x.handle.id))
+                    owners.append(x)
+            if not jobs:
+                return
+            answers = self.batch(jobs)
+            for x, answer in zip(owners, answers):
+                job = answer.job
+                if _digest_directory(job.path) != before[job.path]:
+                    answer = replace(answer, outcome="ERROR", error="Reviewer modified read-only files")
+                self.record(answer)
+                if answer.outcome == "QUOTA" and self.switch(answer):
+                    self.controls()
+                    retry = _Job(job.role, self.slots[job.role], job.path, job.prompt, upper,
+                                 candidate_id=x.handle.id)
+                    answer, = self.batch([retry])
+                    if _digest_directory(job.path) != before[job.path]:
+                        answer = replace(answer, outcome="ERROR", error="Reviewer modified read-only files")
+                    self.record(answer)
+                if answer.outcome != "PASS":
+                    x.reviews_ok = False
+                    continue
+                report = parse_role_report(answer.reply)
+                x.reports.append((answer, report))
+                for finding in report["challenges"]:
+                    self.findings.add(self.c._fingerprint({"target_id": finding.get("target_id") or "general",
+                                                          "severity": finding.get("severity", "blocker")},
+                                                         finding["claim"]))
+                x.accepted &= all(report.get(k, True) is True for k in
+                                  ("acceptance_criteria_satisfied", "approved", "passed"))
+                x.accepted &= str(report.get("verdict", "")).lower() not in ("fail", "reject", "rejected", "error")
+                x.passed_ids.update(report.get("passed_acceptance_ids", []))
+                x.blockers += sum(f.get("severity", "blocker") == "blocker" for f in report["challenges"])
+            for x in candidates:
+                if x.built and self.ws.snapshot_candidate(x.handle)["snapshot_hash"] != x.digest:
+                    raise RuntimeError("Reviewed snapshot changed")
+                x.accepted &= self.criteria <= x.passed_ids
+
+    def verified(self, x):
+        return x.verdict["outcome"] == "PASS" or (not self.required and x.verdict["outcome"] == "NOT_REQUIRED")
+
+    def rank(self, candidates):
+        def key(x):
+            return (not self.verified(x), not x.accepted, not x.reviews_ok, x.blockers, x.simplicity, x.engine)
+        best = min(candidates, key=key)
+        if self.strategy == "arena":
+            for rank, x in enumerate(sorted(candidates, key=key), 1):
+                self.arena.append(dict(candidate_id=x.handle.id, role=x.handle.role, engine=x.engine,
+                                       round=self.rnd, snapshot_hash=x.digest, verification_outcome=x.verdict["outcome"],
+                                       blockers=x.blockers, simplicity=x.simplicity, reviews_ok=x.reviews_ok,
+                                       acceptance_criteria_satisfied=x.accepted, rank=rank, winner=False,
+                                       reviews={a.job.role: r for a, r in x.reports}))
+        return best
+
+    def track(self, x, blockers):
+        verdict = x.verdict
+        ids = sorted(set(verdict.get("failing_test_ids", [])))
+        fingerprints = sorted(o["fingerprint"] for o in blockers)
+        fingerprint = sha256_text(compact_json([verdict["outcome"], ids, fingerprints, x.accepted,
+                                                sorted(x.passed_ids), sorted(self.criteria - x.passed_ids)]))
+        point = dict(round=self.rnd, candidate_hash=x.digest, failing_test_ids=ids,
+                     open_blocker_fingerprints=fingerprints, passed_acceptance_ids=sorted(x.passed_ids),
+                     failure_fingerprint=fingerprint)
+        self.progress.append(point)
+        if (not self.pivot or self.strategy == "arena" or not x.reviews_ok or not x.built
+                or verdict["outcome"] not in ("FAIL", "PASS", "NOT_REQUIRED")):
+            self.history.clear()
+            return
+        for role in self.builders:
+            override = self.overrides.get(role, {})
+            if role in self.pivoted or ((role in self.pins or override) and not override.get("allow_pivot")):
+                continue
+            # A reduction in any unresolved set breaks stagnation, even if
+            # another check has started failing in the meantime.
+            counts = (len(ids) or int(verdict["outcome"] == "FAIL"), len(fingerprints),
+                      len(self.criteria - x.passed_ids), int(not x.accepted), -len(x.passed_ids))
+            identity = (x.digest, fingerprint)
+            last, previous, streak = self.history.get(role, (None, None, 0))
+            stagnant = identity == previous or (last and all(n >= old for n, old in zip(counts, last)))
+            streak = streak + 1 if stagnant else 1
+            self.history[role] = (counts, identity, streak)
+            other = _peer(self.slots[role].engine)
+            if streak >= self.stagnation and self.rnd < self.rounds and other not in self.exhausted:
+                self.pivoted.add(role)
+                self.slots[role] = ModelSlot(other)
+                self.sessions.pop(role, None)
+                self.stream(role, other, "pivot", f"Fresh session after {streak} stagnant attempts: {fingerprint}")
+
+    def execute(self):
+        self.phase("planning")
+        if not self.builders or not self.reviewers:
+            return "failed", "A builder and independent reviewer are required"
+        self.ws = CandidateWorkspace(self.c.workdir)
+        try:
+            if not self.plan():
+                return "failed", "Planning attempt failed"
+            for self.rnd in range(1, self.rounds + 1):
+                self.phase("building")
+                revision = self.revision
+                candidates = self.build()
+                if not any(x.built for x in candidates) or (
+                        self.strategy != "arena" and not all(x.built for x in candidates)):
+                    return "failed", "Required builder failed"
+                self.phase("verifying")
+                for x in candidates:
+                    self.controls()
+                    self.verify(x)
+                self.phase("reviewing")
+                self.review(candidates)
+                best = self.rank(candidates)
+                self.outcome = best.verdict["outcome"]
+                self.controls()
+                # Losing candidates retain reports in the scorecard. They
+                # cannot resolve or create obligations for the winning tree.
+                if self.strategy != "arena" or (best.accepted and not best.blockers and best.reviews_ok):
+                    for answer, report in best.reports:
+                        self.ingest(answer, report, review=True)
+                for x in candidates:
+                    self.c.update_candidate(x.handle.id, state="reviewed" if x.reviews_ok else "failed")
+                with scheduling_lock(self.c):
+                    self.controls()
+                    blockers = self.c.active_blockers(self.mid)
+                    if (best.built and self.verified(best) and best.reviews_ok and best.accepted
+                            and not best.blockers and not blockers and self.revision == revision):
+                        self.c.update_mission(self.mid, state="integrating")
+                        if self.token.is_cancelled():
+                            raise _Cancelled
+                        published = self.ws.integrate_candidate(best.handle,
+                                                               expected_primary_hash=best.snapshot["primary_hash"])
+                        if not published["integrated"] or published["integrated_hash"] != best.digest:
+                            raise RuntimeError("Integration hash mismatch")
+                        self.c.update_candidate(best.handle.id, state="integrated")
+                        for row in self.arena:
+                            row["winner"] = row["candidate_id"] == best.handle.id
+                        return "converged", f"Integrated {best.digest} in round {self.rnd}"
+                if not any(x.reviews_ok for x in candidates) or self.outcome in ("ERROR", "SKIPPED"):
+                    return "failed", f"Review or verification unavailable ({self.outcome})"
+                if revision == self.revision:
+                    self.track(best, blockers)
+                self.previous = best
+                for x in candidates:
+                    if x is not best:
+                        self.ws.cleanup_candidate(x.handle)
+            return "escalated", "Round budget exhausted with unresolved criteria"
+        finally:
+            self.ws.cleanup_all()
+
+    def metrics(self, state):
+        elapsed = time.monotonic() - self.started
+        chars = sum(t["prompt_chars"] for t in self.turns)
+        llm = sum(t["engine"] != "shell" for t in self.turns)
+        return dict(rounds_used=self.rnd, turns_count=len(self.turns), llm_turns=llm,
+                    zero_token_turns=len(self.turns) - llm, wall_clock_seconds=elapsed,
+                    total_duration_sec=sum(t["duration_sec"] for t in self.turns),
+                    time_to_first_verified_candidate=self.first_verified,
+                    first_pass_acceptance_rate=float(state == "converged" and self.rnd == 1),
+                    pivots_count=len(self.pivoted), failovers_count=len(self.failovers),
+                    pivot_recovery_rate=float(state == "converged") if self.pivoted else None,
+                    reviewer_unique_valid_findings=len(self.findings), actual_prompt_chars=chars,
+                    naive_full_transcript_chars=self.naive, compression_ratio=chars / self.naive if self.naive else 1,
+                    strategy=self.strategy, arena=self.arena, progress=self.progress, verification_outcome=self.outcome)

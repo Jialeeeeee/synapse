@@ -1,50 +1,98 @@
 """Zero-poll native lifecycle hooks for AGY and Codex."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-from .cortex import Cortex
+from .cortex import Cortex, resolve_repo_root
 from .engines import discover_executable
 
 
-def git_dirty_files(cwd: Path, git_exe: str | None = None) -> list[str]:
-    """Return up to 25 dirty/untracked paths relative to cwd, ignoring .synapse/."""
+def _dirty_state(cwd: Path, git_exe: str | None = None) -> tuple[list[str], str]:
     exe = git_exe or discover_executable("git")
-    if not exe or not cwd.exists():
-        return []
+    if not exe or not cwd.is_dir():
+        return [], ""
+
+    def git(*args):
+        return subprocess.run([exe, "-c", "core.quotepath=false", *args], cwd=cwd,
+                              capture_output=True, check=True, timeout=2).stdout
+
+    files = []
+    digest = hashlib.sha256()
     try:
-        proc = subprocess.run(
-            [exe, "status", "--porcelain"],
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
-        )
-        if proc.returncode != 0:
-            return []
-        files: list[str] = []
-        for line in proc.stdout.splitlines():
-            if len(line) < 4:
+        records = iter(git("status", "--porcelain", "-z", "-uall", "--", ".", ":(exclude).synapse").split(b"\0"))
+        for record in records:
+            if not record:
                 continue
-            path_part = line[3:].strip()
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ", 1)[1].strip()
-            norm = path_part.replace("\\", "/")
-            if norm.startswith(".synapse/") or norm == ".synapse":
-                continue
-            files.append(norm)
-            if len(files) >= 25:
-                break
-        return files
-    except (OSError, subprocess.SubprocessError):
-        return []
+            digest.update(record + b"\0")
+            if b"R" in record[:2] or b"C" in record[:2]:
+                digest.update(next(records) + b"\0")
+            name = record[3:].decode("utf-8", "replace")
+            if len(files) < 25:
+                files.append(name)
+            if record.startswith(b"??"):
+                path = cwd / name
+                if path.is_symlink():
+                    digest.update(os.fsencode(os.readlink(path)))
+                elif path.is_file():
+                    with path.open("rb") as stream:
+                        digest.update(hashlib.file_digest(stream, "sha256").digest())
+        if files:
+            for flags in ([], ["--cached"]):
+                digest.update(git("diff", "--no-ext-diff", "--no-textconv", "--binary", *flags,
+                                  "--", ".", ":(exclude).synapse"))
+    except (OSError, subprocess.SubprocessError, StopIteration):
+        pass
+    return files, digest.hexdigest()
+
+
+def git_dirty_files(cwd: Path, git_exe: str | None = None) -> list[str]:
+    """Legacy display sample. Deduplication also covers files outside this list."""
+    return _dirty_state(cwd, git_exe)[0]
+
+
+def _deliver(cortex, engine, session, event):
+    consumer = f"{engine}:{session}"
+    pack = cortex.prepare_delta(consumer, engine=engine, exclude_own_session=session,
+                                include_contracts=event == "SessionStart")
+    output = "{}" if engine == "agy" else ""
+    if pack["has_delta"]:
+        text = pack["injected_text"]
+        if engine == "agy":
+            obj = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+            if event == "PreInvocation":
+                obj["terminationBehavior"] = ""
+        else:
+            obj = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+        output = json.dumps(obj, ensure_ascii=False)
+    # The v0.2 CLI writes any nonempty return value. Emit here to flush before
+    # ack, returning an empty string so it cannot print the same envelope twice.
+    if sys.argv[1:3] == ["hook", engine]:
+        if output:
+            sys.stdout.write(output)
+            sys.stdout.flush()
+        output = ""
+    if pack["delivered_through_seq"] > pack["from_seq"]:
+        try:
+            cortex.ack_delta(consumer, pack["delivered_through_seq"], engine=engine, role="interactive")
+        except Exception as exc:
+            print(f"Synapse hook ack failed: {type(exc).__name__}", file=sys.stderr)
+    return output
+
+
+def _checkpoint(cortex, engine, session, message):
+    if not cortex.has_recent_commit(session):
+        files, digest = _dirty_state(cortex.workdir)
+        if message or files:
+            cortex.commit("checkpoint", topic=f"session:{session[:8]}",
+                          summary=message or f"Session touched {len(files)} file(s)",
+                          author_engine=engine, session_id=session, scope="repo",
+                          payload={"files": files, "dirty_hash": digest}, render_md=False)
+    cortex.render_live_state_md(force=True)
 
 
 def _extract_agy_transcript_tail(transcript_path: str | None) -> str:
@@ -108,63 +156,14 @@ def handle_agy_hook(raw_stdin: str) -> str:
         payload = json.loads(raw_stdin or "{}")
         event = str(payload.get("hookEventName") or "")
         conv_id = str(payload.get("conversationId") or "agy-default")
-        workdir = _resolve_agy_workspace(payload)
-        cortex = Cortex(workdir)
-        consumer_id = f"agy:{conv_id}"
-
-        if event == "SessionStart":
-            delta = cortex.pull_delta(
-                consumer_id,
-                engine="agy",
-                role="interactive",
-                exclude_own_session=conv_id,
-                include_contracts=True,
-            )
-            if delta["has_delta"]:
-                return json.dumps(
-                    {"injectSteps": [{"systemMessage": {"systemMessage": delta["injected_text"]}}]},
-                    ensure_ascii=False,
-                )
+        if event == "PreInvocation" and int(payload.get("invocationNum", 0) or 0) != 0:
             return "{}"
-
-        if event == "PreInvocation":
-            # Critical debounce: fire ONLY once per user turn, not on every tool-loop model call.
-            if int(payload.get("invocationNum", 0) or 0) != 0:
-                return "{}"
-            delta = cortex.pull_delta(
-                consumer_id,
-                engine="agy",
-                role="interactive",
-                exclude_own_session=conv_id,
-                include_contracts=False,
-            )
-            if delta["has_delta"]:
-                return json.dumps(
-                    {
-                        "injectSteps": [{"systemMessage": {"systemMessage": delta["injected_text"]}}],
-                        "terminationBehavior": "",
-                    },
-                    ensure_ascii=False,
-                )
-            return "{}"
-
+        cortex = Cortex(resolve_repo_root(_resolve_agy_workspace(payload)))
+        if event in ("SessionStart", "PreInvocation"):
+            return _deliver(cortex, "agy", conv_id, event)
         if event == "Stop":
-            if not cortex.has_recent_commit(conv_id):
-                snippet = _extract_agy_transcript_tail(payload.get("transcriptPath"))
-                dirty = git_dirty_files(workdir)
-                if snippet or dirty:
-                    summary = snippet[:600] if snippet else f"Session touched {len(dirty)} file(s)"
-                    cortex.commit(
-                        "checkpoint",
-                        topic=f"session:{conv_id[:8]}",
-                        summary=summary,
-                        author_engine="agy",
-                        author_role="interactive",
-                        session_id=conv_id,
-                        payload={"files": dirty},
-                    )
+            _checkpoint(cortex, "agy", conv_id, _extract_agy_transcript_tail(payload.get("transcriptPath")))
             return json.dumps({"decision": "allow"})
-
         return "{}"
     except Exception as exc:
         print(f"Synapse AGY hook skipped: {type(exc).__name__}", file=sys.stderr)
@@ -180,47 +179,11 @@ def handle_codex_hook(raw_stdin: str) -> str:
         payload = json.loads(raw_stdin or "{}")
         event = str(payload.get("hook_event_name") or "")
         session_id = str(payload.get("session_id") or "codex-default")
-        cwd = Path(str(payload.get("cwd") or os.getcwd())).resolve()
-        cortex = Cortex(cwd)
-        consumer_id = f"codex:{session_id}"
-
+        cortex = Cortex(resolve_repo_root(payload.get("cwd") or os.getcwd()))
         if event in ("SessionStart", "UserPromptSubmit"):
-            delta = cortex.pull_delta(
-                consumer_id,
-                engine="codex",
-                role="interactive",
-                exclude_own_session=session_id,
-                include_contracts=(event == "SessionStart"),
-            )
-            if delta["has_delta"]:
-                return json.dumps(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": event,
-                            "additionalContext": delta["injected_text"],
-                        }
-                    },
-                    ensure_ascii=False,
-                )
-            return ""
-
+            return _deliver(cortex, "codex", session_id, event)
         if event == "Stop":
-            if not cortex.has_recent_commit(session_id):
-                last_msg = str(payload.get("last_assistant_message") or "").strip()
-                dirty = git_dirty_files(cwd)
-                if last_msg or dirty:
-                    summary = last_msg[:800] if last_msg else f"Session touched {len(dirty)} file(s)"
-                    cortex.commit(
-                        "checkpoint",
-                        topic=f"session:{session_id[:8]}",
-                        summary=summary,
-                        author_engine="codex",
-                        author_role="interactive",
-                        session_id=session_id,
-                        payload={"files": dirty},
-                    )
-            return ""
-
+            _checkpoint(cortex, "codex", session_id, str(payload.get("last_assistant_message") or "").strip())
         return ""
     except Exception as exc:
         print(f"Synapse Codex hook skipped: {type(exc).__name__}", file=sys.stderr)
