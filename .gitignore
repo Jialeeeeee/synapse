@@ -1,0 +1,13 @@
+# Synapse runtime & machine-local configs
+.synapse/
+.agents/
+.codex/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Local live sandbox outputs
+examples/live_sandbox_repo/
+examples/live_proof_report.json
+examples/codesign_output_*.json
